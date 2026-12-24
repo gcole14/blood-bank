@@ -1,0 +1,28 @@
+namespace bank
+
+test "a copy knows where it is" {
+    assert Place.of(.Windows, "C:\\a b\\Blood Bank.exe") == .Some(Place { dir: "C:/a b", exe: "Blood Bank.exe", stage: "C:/a b/.update" })
+    assert Place.of(.Linux, "/u/lib/blood-bank/blood-bank") == .Some(Place { dir: "/u/lib/blood-bank", exe: "blood-bank", stage: "/u/lib/blood-bank/.update" })
+    assert Place.of(.MacOs, "/Applications/Blood Bank.app/Contents/MacOS/Blood Bank") == .Some(Place {
+        dir: "/Applications/Blood Bank.app", exe: "Contents/MacOS/Blood Bank", stage: "/Applications/.blood-bank-update", whole: true
+    })
+    assert Place.of(.MacOs, "/usr/local/bin/bank") == .None
+    assert Place.of(.Linux, "") == .None
+}
+
+test "each computer gets its own file, or none" {
+    assert package_for(.Windows, .X86_64, "1.2.3") == .Some("blood-bank-1.2.3-windows-x64.zip")
+    assert package_for(.Linux, .X86_64, "1.2.3") == .Some("blood-bank-1.2.3-linux-x86_64.tar.gz")
+    assert package_for(.MacOs, .Aarch64, "1.2.3") == .Some("blood-bank-1.2.3-macos-arm64.zip")
+    assert package_for(.MacOs, .X86_64, "1.2.3") == .None
+    assert package_for(.Linux, .Aarch64, "1.2.3") == .None
+}
+
+test "checksums are found by the whole name and computed right" {
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex(std.bytes.of_str("abc").view_of()) == abc
+    let list = "${std.text.upper(abc)}  a.zip\nnothing  b.zip\n$abc *c.zip\n"
+    assert sum_for(list, "a.zip") == .Some(abc.clone())
+    assert sum_for(list, "c.zip") == .Some(abc)
+    assert sum_for(list, "b.zip") == .None && sum_for(list, ".zip") == .None && sum_for("", "a.zip") == .None
+}

@@ -111,8 +111,12 @@ test "typing a link and pressing return adds it, and command-2 turns the page" {
 test "the setup panel says what's missing, and goes away and comes back" {
     let d = Desk.open(State { setup: Setup { os: .Windows, blood: .Have("0.0.19"), latest: "0.0.22", clang: .Missing } })
     let panel = "root/page/setup"
-    assert d.click("$panel/#0/get")
-    assert d.s.queue.len() == 1 && (d.s.queue[0] is .Page(p) && p.contains("windows-bootstrap"))
+    assert d.click("$panel/#0/act/go/b")
+    assert d.s.queue == [Task.Install("blood")]
+    // Without winget there's no button for this one, but there's a page.
+    assert !d.click("$panel/#1/act/go/b")
+    assert d.click("$panel/#1/side/get")
+    assert d.s.queue.len() == 2 && (d.s.queue[1] is .Page(p) && p.contains("llvm"))
     assert d.click("$panel/#1/t/run/copy")
     assert d.s.copy == .Some("winget install LLVM.LLVM")
     d.s.queue = []
@@ -128,4 +132,37 @@ test "the setup panel says what's missing, and goes away and comes back" {
     d.s.setup.blood = .Have("0.0.22")
     assert !d.click("$panel/top/later")
     assert !d.click("root/page/mast/side/line/setup")
+}
+
+test "one thing is installed at a time, and one that failed says so" {
+    let d = Desk.open(State { installing: "llvm", setup: Setup { os: .Windows, blood: .Missing, clang: .Missing, helper: "winget" } })
+    let panel = "root/page/setup"
+    assert !d.click("$panel/#0/act/go/b") && !d.click("$panel/#1/act/go/b")
+    d.s.installing = ""
+    d.s.installed = "llvm"
+    d.s.install_note = "that didn't work."
+    assert d.click("$panel/#1/side/get")
+    assert d.click("$panel/#1/act/go/b")
+    assert d.s.queue.contains(Task.Install("llvm"))
+}
+
+test "a newer blood bank is offered on every tab until you say not now" {
+    let d = Desk.open(State { can_renew: true, renewal: .Offered("9.0.0"), tab: .Tools })
+    assert d.click("root/page/offer/page")
+    assert d.s.queue == [Task.Page("$RELEASES/tag/v9.0.0")]
+    d.s.queue = []
+    assert d.click("root/page/offer/later")
+    assert !d.click("root/page/offer/go/b")
+    assert d.click("root/page/mast/side/version/show")
+    assert d.click("root/page/offer/go/b")
+    assert d.s.queue == [Task.Renew("9.0.0")]
+    // One that can't replace itself only says where the new one is.
+    d.s.can_renew = false
+    assert !d.click("root/page/offer/go/b") && d.click("root/page/offer/page")
+    d.s.renewal = .Getting("9.0.0")
+    assert !d.click("root/page/offer/later")
+    d.s.renewal = .Newest
+    d.s.queue = []
+    assert d.click("root/page/mast/side/version/look")
+    assert d.s.queue == [Task.Look] && d.s.asked
 }

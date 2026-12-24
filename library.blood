@@ -14,6 +14,8 @@ pub struct Home {
     os: std.os.Os = std.os.target()
     /// `BLOOD_CC`, the compiler you told Blood to use.
     cc: str = ""
+    /// `%SystemRoot%`.
+    windows: str = ""
     /// The environment that programs start with, as `KEY=VALUE`, without `PATH`.
     env: Vec<str> = []
 }
@@ -40,6 +42,7 @@ pub fn Home.find() -> Home needs { std.sys.Env } {
         user: around.user.clone()
         os
         cc: std.sys.Env.var("BLOOD_CC") ?? ""
+        windows: around.windows.clone()
         env
     }
 }

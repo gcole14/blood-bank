@@ -1,0 +1,86 @@
+/// Installs what the setup panel says is missing, when you press its button.
+namespace bank
+
+/// At most one installation at a time.
+pub linear struct Installer {
+    what: str
+    steps: Vec<Vec<str>>
+    child: Vec<std.sys.IoChild>
+}
+
+pub fn Installer.new() -> Installer { Installer { what: "", steps: [], child: Vec.new_linear<std.sys.IoChild>() } }
+
+/// Lets an installation finish on its own: half of one is worse than either.
+pub fn Installer.close(move i: Installer) needs { std.sys.Process } {
+    let Installer { what: _, steps: _, child } = move i
+    Vec.drain_with(move child) { move c => let_go(move c) }
+}
+
+/// The package managers of Linux, and how each is asked to install something.
+pub const MANAGERS: [(str, str); 4] = [
+    ("apt-get", "install -y"), ("dnf", "install -y"), ("zypper", "--non-interactive install"), ("pacman", "-S --noconfirm --needed")
+]
+
+/// What on this computer can install things. "" when nothing can.
+pub fn Home.helper(h: Home) -> str needs { std.sys.Fs } {
+    match h.os {
+        .Windows => if h.which("winget") is .Some(_) { "winget" } else { "" }
+        .Linux => {
+            // `pkexec` is what asks for your password in a window.
+            if h.which("pkexec") is .None { return "" }
+            for m in MANAGERS { if h.which(m.0) is .Some(_) { return m.0.clone() } }
+            ""
+        }
+        _ => ""
+    }
+}
+
+priv fn Engine.install_log(e: Engine) -> str { "${e.home.root}/install.log" }
+
+pub fn Engine.begin_install(mut e: Engine, mut s: State, what: str) needs { std.sys.Fs, std.sys.Process } {
+    if !e.installer.child.is_empty() { return }
+    for f in s.setup.fixes() {
+        if f.what != what || f.steps.is_empty() { continue }
+        let _ = try std.sys.Fs.make_dir_all(e.home.root)
+        let _ = try std.sys.write_text(e.install_log(), "")
+        e.installer.what = what.clone()
+        e.installer.steps = f.steps.clone()
+        s.installing = what.clone()
+        s.install_note = ""
+        e.next_install(mut s)
+        return
+    }
+}
+
+priv fn Engine.next_install(mut e: Engine, mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    let argv = e.installer.steps[0].clone()
+    e.installer.steps = e.installer.steps.slice(1, e.installer.steps.len())
+    let ran = try e.start(argv, e.home.root, .File { path: e.install_log(), append: true }, false)
+    match move ran {
+        .Ok(c) => e.installer.child.push_linear(move c)
+        .Err(err) => e.end_install(mut s, "couldn't start ${argv[0]}: $err")
+    }
+}
+
+priv fn Engine.end_install(mut e: Engine, mut s: State, note: str) needs { std.sys.Fs, std.sys.Process } {
+    s.installing = ""
+    s.installed = e.installer.what.clone()
+    s.install_note = note.clone()
+    e.begin_check(mut s)
+}
+
+pub fn Engine.turn_install(mut e: Engine, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if e.installer.child.is_empty() { return false }
+    let .Some(exit) = exit_of(mut e.installer.child[0]) else { return false }
+    if (try e.installer.child.pop_linear()).ok() is .Some(c) { let _ = try std.sys.IoChild.close_exit(move c) }
+    if exit == .Code(0) && !e.installer.steps.is_empty() {
+        e.next_install(mut s)
+    } else if exit == .Code(0) {
+        // The check that follows has the last word: this only shows if it's still missing.
+        e.end_install(mut s, if e.home.os is .MacOs { "finish it in apple's window, then check again." } else { "that finished, but it still isn't right. try it yourself." })
+    } else {
+        let last = tail(std.sys.Fs.read_text(e.install_log()) ?? "", 1)
+        e.end_install(mut s, if last.is_empty() { "that didn't work." } else { "that didn't work: ${clip(last[0], 200)}" })
+    }
+    true
+}

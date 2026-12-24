@@ -7,26 +7,27 @@ what the program may touch, then build it and open it. Blood Bank is written in 
 
 ## Get it
 
-Blood Bank runs on Windows, Linux and macOS. You need [Blood](https://github.com/anomalyco/blood#get-started)
-0.0.22, git, and what Blood needs to build windows on your system:
+Download it from the [latest release](https://github.com/gcole14/blood-bank/releases/latest), unpack it
+somewhere of your own, and open it:
 
-| system | needs |
+| system | file |
 | --- | --- |
-| Windows 10 or 11, x64 | LLVM 16 or newer, and Visual Studio Build Tools with the C++ workload |
-| Linux, x64 | Clang 19, patchelf, a Vulkan driver, [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) 29 in `/usr/local`, and the development packages listed in [`build.yml`](.github/workflows/build.yml) |
-| macOS 15, Apple Silicon | Xcode Command Line Tools 16.3 or newer |
+| Windows 10 or 11, x64 | `windows-x64.zip` |
+| Linux, x64 | `linux-x86_64.tar.gz`, for Ubuntu 24.04 or something as new |
+| macOS 15, Apple Silicon | `macos-arm64.zip` |
 
-```sh
-git clone https://github.com/gcole14/blood-bank
-cd blood-bank
-./build.sh --install       # Linux and macOS
-.\build.ps1 -Install       # Windows
-```
+It isn't signed with a paid certificate, so your system warns you the first time. On Windows, choose
+*More info*, then *Run anyway*. On a Mac, move it to Applications, try to open it once, then allow it in
+System Settings under Privacy & Security.
 
-Once it's running, Blood Bank tells you what's missing. When it starts, it looks for Blood, Clang, git
-and, on Windows, Visual Studio's C++ tools, and asks GitHub which release of Blood is the newest. If
-something has to be installed or updated, a panel in the library says what and how. It never installs
-anything itself.
+**It says what's missing.** When it starts, Blood Bank looks for Blood, Clang, git and, on Windows, Visual
+Studio's C++ tools. A panel lists whatever has to be installed or updated, with a button that does it. The
+button runs Blood's own installer, `winget`, your Linux package manager or Apple's developer tools
+installer. Nothing is installed until you press it.
+
+**It updates itself.** It asks GitHub for a newer release when it starts and every six hours. *Update and
+restart* downloads it, compares its SHA-256 with the one in the release, starts it once to see that it
+runs, and only then replaces the old one. If any of that fails, you keep the version you have.
 
 Two limits come from Blood 0.0.22 itself:
 
@@ -59,6 +60,22 @@ Set `BLOOD_BANK_HOME` to keep it somewhere else.
 
 ## Work on it
 
+You need [Blood](https://github.com/anomalyco/blood#get-started) 0.0.22, git, and what Blood needs to
+build windows on your system:
+
+| system | needs |
+| --- | --- |
+| Windows | LLVM 16 or newer, and Visual Studio Build Tools with the C++ workload |
+| Linux | Clang 19, patchelf, a Vulkan driver, [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) 29 in `/usr/local`, and the development packages listed in [`build.yml`](.github/workflows/build.yml) |
+| macOS | Xcode Command Line Tools 16.3 or newer |
+
+```sh
+git clone https://github.com/gcole14/blood-bank
+cd blood-bank
+./build.sh --install       # Linux and macOS
+.\build.ps1 -Install       # Windows
+```
+
 ```sh
 ./build.sh --test       # the tests                              (.\build.ps1 -Test)
 ./build.sh --shots      # every screen as a PNG in target/shots  (.\build.ps1 -Shots)
@@ -70,11 +87,17 @@ Set `BLOOD_BANK_HOME` to keep it somewhere else.
 | `view.blood`, `theme.blood`, `art.blood` | the window, its look, and its pictures |
 | `engine.blood` | runs `git`, `blood` and `curl` without holding up the window |
 | `library.blood` | what's on disk |
-| `setup.blood` | what has to be installed, and what to say when it isn't |
+| `setup.blood`, `installing.blood` | what has to be installed, and installing it |
+| `renew.blood`, `renewing.blood` | Blood Bank's own updates |
 | `platform.blood` | everything that differs between Windows, Linux and macOS |
 | `repo.blood`, `manifest.blood`, `github.blood` | read links, `package.blood` files and search results |
 
 To add a tool, start at `tools` in `view.blood`.
 
+To release a version, change it in `package.blood` and `renew.blood`, write what's new in `RELEASE.md`, and
+push a tag such as `v0.2.0`. GitHub builds all three systems and publishes them together, and copies that
+are already out there offer to update.
+
 The fonts are [Anton](https://github.com/googlefonts/AntonFont) and OpenMono, both under the SIL Open
-Font License. The licenses are next to them in `assets/fonts`.
+Font License. The licenses are next to them in `assets/fonts`. OpenMono's line gap is folded into its
+line height here, because Blood 0.0.22 cuts off the last line of a paragraph on a Mac otherwise.

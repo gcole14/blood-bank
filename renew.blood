@@ -1,0 +1,105 @@
+/// Blood Bank's own updates: which one there is, which file is for this computer, and where it goes.
+/// `Engine` does the downloading and the swapping.
+namespace bank
+
+/// The same as in `package.blood`. The build scripts refuse to build when they differ.
+pub const VERSION: str = "0.1.0"
+
+pub const RELEASES: str = "https://github.com/gcole14/blood-bank/releases"
+
+@derive(Eq, Show)
+pub enum Renewal {
+    Unknown
+    Looking
+    Newest
+    Unreachable
+    /// This version is out.
+    Offered(str)
+    Getting(str)
+    /// Downloaded and tried. It goes in as soon as nothing is being built.
+    Ready(str)
+    Failed { version: str, why: str }
+}
+
+/// Where this copy of Blood Bank is.
+@derive(Eq, Show)
+pub struct Place {
+    /// The folder its files are in. On a Mac, the app itself.
+    dir: str
+    /// The program, from there.
+    exe: str
+    /// Where an update is prepared: on the same disk, so that putting it in place only renames.
+    stage: str
+    /// Nothing else lives in `dir`, so it's replaced as a whole. A signed Mac app has to be.
+    whole: bool = false
+}
+
+pub fn parent(path: str) -> str {
+    let cut = std.text.rfind(path, "/") ?? return ""
+    path[0..cut].clone()
+}
+
+/// Works it out from the path of the running program. `.None` if that isn't a Mac app on a Mac.
+pub fn Place.of(os: std.os.Os, exe: str) -> Option<Place> {
+    let full = slashes(exe)
+    let dir = parent(full)
+    if dir.is_empty() { return .None }
+    let file = full[dir.len() + 1..full.len()].clone()
+    if !(os is .MacOs) { return .Some(Place { dir: dir.clone(), exe: file, stage: "$dir/.update" }) }
+    if !dir.ends_with(".app/Contents/MacOS") { return .None }
+    let app = parent(parent(dir))
+    .Some(Place { dir: app, exe: "Contents/MacOS/$file", stage: "${parent(app)}/.blood-bank-update", whole: true })
+}
+
+/// The file in a release that's for this kind of computer, if there is one.
+pub fn package_for(os: std.os.Os, cpu: std.os.CpuArch, version: str) -> Option<str> {
+    let intel = cpu == std.os.CpuArch.X86_64
+    match os {
+        .Windows => if intel { .Some("blood-bank-$version-windows-x64.zip") } else { .None }
+        .Linux => if intel { .Some("blood-bank-$version-linux-x86_64.tar.gz") } else { .None }
+        .MacOs => if intel { .None } else { .Some("blood-bank-$version-macos-arm64.zip") }
+        _ => .None
+    }
+}
+
+/// The one folder inside that file.
+pub fn package_top(os: std.os.Os) -> str {
+    match os { .Windows => "Blood Bank", .MacOs => "Blood Bank.app", _ => "blood-bank" }
+}
+
+pub fn unpack(os: std.os.Os, windows: str, file: str, into: str) -> Vec<str> {
+    match os {
+        // By its full path: Git brings a `tar` that can't read zip files.
+        .Windows => ["$windows\\System32\\tar.exe", "-xf", file.clone(), "-C", into.clone()]
+        .MacOs => ["ditto", "-x", "-k", file.clone(), into.clone()]
+        _ => ["tar", "-xzf", file.clone(), "-C", into.clone()]
+    }
+}
+
+pub fn start_again(os: std.os.Os, p: Place) -> Vec<str> {
+    if os is .MacOs { ["open", "-n", p.dir.clone()] } else { ["${p.dir}/${p.exe}"] }
+}
+
+/// The checksum of `file` in a list like the one `sha256sum` writes.
+pub fn sum_for(list: str, file: str) -> Option<str> {
+    for line in list.lines() {
+        let words: Vec<str> = []
+        for w in line.trim().split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() == 2 && words[0].len() == 64 && (words[1] == file || words[1] == "*$file") { return .Some(lower(words[0])) }
+    }
+    .None
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in std.crypto.sha256(bytes) {
+        let (high, low) = ((b >> 4).to_u64(), (b & 15).to_u64())
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+/// What `--version` prints. An update has to say this before it's trusted to replace anything.
+pub fn version_line(version: str) -> str { "blood bank $version" }

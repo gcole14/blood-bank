@@ -24,11 +24,15 @@ jobs:
       - run: ./build.sh --shots
       - name: Open the app and see that it stays open
         run: |
-          "dist/Blood Bank.app/Contents/MacOS/Blood Bank" & pid=$!
+          # From the zip, unpacked the way the updater does it.
+          mkdir unpacked && ditto -x -k dist/*.zip unpacked
+          app="unpacked/Blood Bank.app"
+          codesign --verify --strict "$app"
+          "$app/Contents/MacOS/Blood Bank" --version
+          "$app/Contents/MacOS/Blood Bank" & pid=$!
           sleep 8
           screencapture -x target/shots/desktop.png || true
           kill $pid
-      - run: ditto -c -k --keepParent "dist/Blood Bank.app" dist/blood-bank-mac-arm64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: mac
@@ -56,8 +60,10 @@ jobs:
       - run: ./build.sh --shots
       - name: Open the app and see that it stays open
         run: |
+          mkdir unpacked && tar -xzf dist/*.tar.gz -C unpacked
+          unpacked/blood-bank/blood-bank --version
           code=0
-          timeout 8 xvfb-run -a dist/blood-bank/blood-bank || code=$?
+          timeout 8 xvfb-run -a unpacked/blood-bank/blood-bank || code=$?
           test $code = 124
       - uses: actions/upload-artifact@v4
         with:
@@ -86,7 +92,12 @@ jobs:
       - name: Open the app and see that it stays open
         shell: pwsh
         run: |
-          $p = Start-Process "dist\Blood Bank\Blood Bank.exe" -PassThru
+          mkdir unpacked | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf (Get-Item dist\*.zip) -C unpacked
+          if ($LASTEXITCODE) { throw "the zip didn't unpack" }
+          $p = Start-Process "unpacked\Blood Bank\Blood Bank.exe" --version -PassThru -Wait
+          if ($p.ExitCode) { throw "--version ended with $($p.ExitCode)" }
+          $p = Start-Process "unpacked\Blood Bank\Blood Bank.exe" -PassThru
           Start-Sleep 8
           if ($p.HasExited) { throw "it closed with $($p.ExitCode)" }
           Stop-Process $p
@@ -96,3 +107,31 @@ jobs:
           path: |
             dist/*.zip
             target/shots
+  # A tag like v0.1.0 makes a release that running copies then offer to update to.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [mac, linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: built
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          grep -q "version: \"$version\"" package.blood
+          mkdir release
+          cp built/*/dist/blood-bank-* release/
+          cd release
+          for file in windows-x64.zip linux-x86_64.tar.gz macos-arm64.zip; do test -f "blood-bank-$version-$file"; done
+          sha256sum blood-bank-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          # Published only once every file is there, so that no copy finds half a release.
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Blood Bank $version" --notes-file ../RELEASE.md ./*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

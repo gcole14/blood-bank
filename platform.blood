@@ -27,10 +27,20 @@ pub fn data_dir(os: std.os.Os, a: Around) -> str {
 /// Where to look for `git`, `blood` and `curl`. An app opened from a desktop often gets a bare
 /// `PATH`, so the usual places come after it.
 pub fn search_path(os: std.os.Os, a: Around) -> str {
-    match os {
-        .Windows => "${a.path};${a.local}\\Programs\\Blood\\bin;${a.windows}\\System32;${a.windows}"
-        _ => "${a.path}:${a.user}/.blood/bin:${a.user}/.local/blood:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    let usual: Vec<str> = if os is .Windows {
+        [
+            "${a.local}\\Programs\\Blood\\bin", "${a.windows}\\System32", a.windows.clone()
+            // A program that's running doesn't notice when these are added to the path.
+            "C:\\Program Files\\Git\\cmd", "${a.local}\\Microsoft\\WindowsApps"
+        ]
+    } else {
+        ["${a.user}/.blood/bin", "${a.user}/.local/blood", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
     }
+    let mark = path_mark(os)
+    let out = a.path.clone()
+    // It's there already after a restart, which hands this path on.
+    for dir in usual { if !a.path.split(mark).contains(dir) { out = "$out$mark$dir" } }
+    out
 }
 
 pub fn path_mark(os: std.os.Os) -> str { if os is .Windows { ";" } else { ":" } }

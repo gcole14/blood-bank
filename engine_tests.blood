@@ -27,6 +27,17 @@ chmod +x "$4"
 "#
 
 priv const CURL: str = r#"#!/bin/sh
+case "$*" in
+*"--head "*gcole14*) printf 'HTTP/2 302\r\nlocation: https://github.com/gcole14/blood-bank/releases/tag/v99.0.0\r\n\r\n'; exit 0;;
+*install.sh*) while [ "$1" != --output ]; do shift; done; printf 'printf "\\043!/bin/sh\\necho blood 0.0.22\\n" > "%s/blood"; /bin/chmod +x "%s/blood"' "${0%/*}" "${0%/*}" > "$2"; exit 0;;
+*releases/download*)
+    for a; do
+        if [ "$was" = --output ]; then out=$a; fi
+        case "$a" in https://*) /bin/cp "${0%/*}/../release/${a##*/}" "$out" || exit 22;; esac
+        was=$a
+    done
+    exit 0;;
+esac
 case "$*" in *"--head "*) printf 'HTTP/2 302\r\nlocation: https://github.com/anomalyco/blood/releases/tag/v0.0.22\r\n\r\n'; exit 0;; esac
 while [ "$1" != --output ]; do shift; done
 case "$3" in *busy*) exit 22;; esac
@@ -52,7 +63,9 @@ priv fn set_up(root: str) -> Home needs { std.sys.Fs, std.sys.Process } fails { 
 priv fn settle(mut e: Engine, mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     for _ in 0..1000 {
         let _ = e.turn(mut s)
-        if !s.busy() && !s.checking && !(s.shelf is .Loading) { return }
+        let renewing = s.renewal is .Looking | .Getting(_) | .Ready(_)
+        if s.leave { return }
+        if !s.busy() && !s.checking && !renewing && s.installing.is_empty() && !(s.shelf is .Loading) { return }
         std.time.sleep(std.time.millis(10))
     }
 }
@@ -242,5 +255,143 @@ test "a build that can't find clang brings the setup panel back" {
         settle(mut e, mut s)
         assert s.trouble is .Some(t) && t.what.contains("couldn't find it")
         assert s.show_setup && s.setup.blood == .Have("0.0.19")
+    }
+}
+
+test "the buttons install what's missing, and say when they couldn't" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("bank")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin = "${td.path()}/bin"
+        let home = set_up(td.path())?
+        home.path = bin.clone()
+        home.os = .Linux
+        put("$bin/sh", "#!/bin/sh\nexec /bin/sh \"$@\"\n")?
+        put("$bin/pkexec", "#!/bin/sh\nexec \"$@\"\n")?
+        put("$bin/apt-get", "#!/bin/sh\necho 'E: no such luck'\nexit 100\n")?
+        std.sys.Fs.remove("$bin/blood")?
+        let e = Engine.new(move home)
+        defer Engine.close(move e)
+        let s = State {}
+        s.queue.push(.Check)
+        settle(mut e, mut s)
+        assert s.setup.blood == .Missing && s.setup.clang == .Missing && s.setup.helper == "apt-get"
+
+        s.queue.push(.Install("blood"))
+        settle(mut e, mut s)
+        assert s.setup.blood == .Have("0.0.22")
+
+        s.queue.push(.Install("clang"))
+        settle(mut e, mut s)
+        assert s.installing == "" && s.installed == "clang" && s.install_note.contains("no such luck")
+        assert s.setup.clang == .Missing
+
+        put("$bin/apt-get", "#!/bin/sh\nprintf '#!/bin/sh\\necho clang version 19.1.0\\n' > \"$${0%/*}/clang\"\n/bin/chmod +x \"$${0%/*}/clang\"\n")?
+        s.queue.push(.Install("clang"))
+        settle(mut e, mut s)
+        assert s.setup.clang == .Have("19") && s.setup.fixes().is_empty()
+    }
+}
+
+// A program that answers `--version` like Blood Bank and otherwise leaves a note that it ran.
+priv fn copy_of(version: str) -> str {
+    "#!/bin/sh\nif [ \"$$1\" = --version ]; then echo blood bank $version; exit 0; fi\n: > \"$${0%/*}/ran-$version\"\n"
+}
+
+/// Makes the release that the stand-in for curl downloads.
+priv fn release(root: str, os: std.os.Os, cpu: std.os.CpuArch, says: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let exe = if os is .MacOs { "Contents/MacOS/Blood Bank" } else { "blood-bank" }
+    let top = "$root/made/${package_top(os)}"
+    let _ = try std.sys.Fs.remove_tree("$root/made")
+    std.sys.Fs.make_dir_all(parent("$top/$exe"))?
+    std.sys.Fs.make_dir_all("$top/fonts")?
+    std.sys.Fs.make_dir_all("$root/release")?
+    put("$top/$exe", copy_of(says))?
+    std.sys.write_text("$top/fonts/same", "same")?
+    std.sys.write_text("$top/fonts/new", "new")?
+    let file = "$root/release/${package_for(os, cpu, "99.0.0") ?? ""}"
+    let _ = std.sys.run_argvs([["tar", "-czf", file.clone(), "-C", "$root/made", package_top(os)]], 1)?
+    let bytes = std.sys.Fs.read(file)?
+    std.sys.write_text("$root/release/SHA256SUMS.txt", "${sha256_hex(bytes.view_of())}  ${package_for(os, cpu, "99.0.0") ?? ""}\n")?
+}
+
+test "an update replaces the program and starts it, or changes nothing" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        for os in [std.os.Os.Linux, std.os.Os.MacOs] {
+            let td = std.r#test.TempDir.with_prefix("bank")?
+            defer std.r#test.TempDir.close_quiet(move td)
+            let root = td.path().clone()
+            let home = set_up(root)?
+            home.os = os
+            // Stand-ins for the Mac's own programs.
+            put("$root/bin/ditto", "#!/bin/sh\nexec tar -xzf \"$3\" -C \"$4\"\n")?
+            put("$root/bin/open", "#!/bin/sh\nexec \"$2/Contents/MacOS/Blood Bank\"\n")?
+            let cpu = if os is .MacOs { std.os.CpuArch.Aarch64 } else { std.os.CpuArch.X86_64 }
+            let exe = if os is .MacOs { "$root/my apps/Blood Bank.app/Contents/MacOS/Blood Bank" } else { "$root/my apps/blood-bank" }
+            let place = Place.of(os, exe) ?? Place { dir: "", exe: "", stage: "" }
+            std.sys.Fs.make_dir_all(parent(exe))?
+            std.sys.Fs.make_dir_all("${place.dir}/fonts")?
+            put(exe, copy_of("0.1.0"))?
+            std.sys.write_text("${place.dir}/fonts/same", "same")?
+            std.sys.write_text("${place.dir}/mine", "not blood bank's")?
+
+            let e = Engine.new(move home, .Some(place.clone()))
+            defer Engine.close(move e)
+            e.renewer.cpu = cpu
+            let s = State {}
+            s.queue.push(.Look)
+            settle(mut e, mut s)
+            assert s.renewal == .Offered("99.0.0") && s.can_renew
+
+            // One that says it's something else.
+            release(root, os, cpu, "98.0.0")?
+            s.queue.push(.Renew("99.0.0"))
+            settle(mut e, mut s)
+            assert s.renewal is .Failed { why, .. } && why.contains("doesn't run")
+            assert !s.leave && std.sys.Fs.read_text(exe)? == copy_of("0.1.0")
+
+            // One that isn't what the checksum says.
+            release(root, os, cpu, "99.0.0")?
+            let sums = std.sys.Fs.read_text("$root/release/SHA256SUMS.txt")?
+            std.sys.write_text("$root/release/SHA256SUMS.txt", "0000${sums[4..sums.len()]}")?
+            s.queue.push(.Renew("99.0.0"))
+            settle(mut e, mut s)
+            assert s.renewal is .Failed { why, .. } && why.contains("checksum")
+            assert !s.leave && std.sys.Fs.read_text(exe)? == copy_of("0.1.0")
+
+            // One that can't all be put in place. (A Mac app is a single move.)
+            std.sys.write_text("$root/release/SHA256SUMS.txt", sums)?
+            if !place.whole {
+                std.sys.Fs.make_dir_all("${place.dir}/fonts/new/in the way")?
+                s.queue.push(.Renew("99.0.0"))
+                settle(mut e, mut s)
+                assert s.renewal is .Failed { why, .. } && why.contains("still have it")
+                assert !s.leave && std.sys.Fs.read_text(exe)? == copy_of("0.1.0")
+                std.sys.Fs.remove_tree("${place.dir}/fonts/new")?
+            }
+
+            s.queue.push(.Renew("99.0.0"))
+            settle(mut e, mut s)
+            assert s.leave
+            assert std.sys.Fs.read_text(exe)? == copy_of("99.0.0")
+            assert std.sys.Fs.read_text("${place.dir}/fonts/new")? == "new"
+            if !place.whole { assert std.sys.Fs.exists("${place.dir}/mine")? }
+            let ran = false
+            for _ in 0..500 {
+                ran = std.sys.Fs.exists("${parent(exe)}/ran-99.0.0")?
+                if ran { break }
+                std.time.sleep(std.time.millis(10))
+            }
+            assert ran
+            // The new copy looks for updates, finds itself and clears up.
+            s.leave = false
+            e.renewer.version = "99.0.0"
+            s.renewal = .Unknown
+            s.queue.push(.Look)
+            settle(mut e, mut s)
+            assert s.renewal == .Newest && !std.sys.Fs.exists(place.stage)?
+        }
     }
 }

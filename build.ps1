@@ -7,6 +7,7 @@ param([switch]$Install, [switch]$Test, [switch]$Shots)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $version = [regex]::Match((Get-Content package.blood -Raw), '(?m)^ *version: "(.*)"').Groups[1].Value
+if (-not (Select-String -Quiet -SimpleMatch "VERSION: str = `"$version`"" renew.blood)) { throw 'package.blood and renew.blood have different versions' }
 # Blood's own file names are so long that Windows refuses them inside a deep folder.
 $store = Join-Path $env:LOCALAPPDATA 'Blood Bank\store\self'
 New-Item -ItemType Directory -Force $store | Out-Null
@@ -31,6 +32,11 @@ New-Item -ItemType Directory -Force $app | Out-Null
 $exe = Join-Path $app 'Blood Bank.exe'
 Invoke-Blood build bank.main --release --db $store -o $exe
 Copy-Item -Recurse assets\fonts (Join-Path $app 'fonts')
+# Blood links to this, and a new Windows doesn't have it. Microsoft lets it be shipped next to a program.
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$runtime = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" | Select-Object -Last 1
+if (-not $runtime) { throw "can't find vcruntime140.dll in Visual Studio" }
+Copy-Item $runtime $app
 
 # The icon, stored in the program the way Windows looks for it: one picture for each size, and a list.
 Add-Type -AssemblyName System.Drawing

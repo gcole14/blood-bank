@@ -39,6 +39,12 @@ pub enum Task {
     Page(str)
     /// Look at what's installed again.
     Check
+    /// See if there's a newer Blood Bank.
+    Look
+    /// Get that version of Blood Bank and restart as it.
+    Renew(str)
+    /// Install or update the `Fix` for this.
+    Install(str)
 }
 
 /// The repository a task changes on disk, for the tasks that do.
@@ -86,7 +92,12 @@ pub enum Msg {
     Get(str)
     Copy(str)
     Check
+    Install(str)
     ShowSetup(bool)
+    /// Look for an update, because you asked or because it's time.
+    Look { asked: bool }
+    Renew
+    ShowOffer(bool)
     Dismiss
     Tick
 }
@@ -113,6 +124,19 @@ pub struct State {
     /// Text on its way to the clipboard, and the last that got there.
     copy: Option<str> = .None
     copied: str = ""
+    /// What's being installed, or "".
+    installing: str = ""
+    /// What was installed last, and what to say about that if it's still missing.
+    installed: str = ""
+    install_note: str = ""
+    renewal: Renewal = .Unknown
+    /// It can update itself. Otherwise it only says where the update is.
+    can_renew: bool = false
+    show_offer: bool = true
+    /// You pressed the button, so say how it went even if there's nothing new.
+    asked: bool = false
+    /// The updated copy has started, so this one goes.
+    leave: bool = false
     beat: u64 = 0
     art: Art = Art {}
 }
@@ -228,6 +252,25 @@ pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
             s.checking = true
             s.ask(.Check)
         }
+        .Install(what) => {
+            if s.installing.is_empty() { s.ask(.Install(move what)) }
+        }
+        .Look { asked } => {
+            // A version on offer, on its way or gone wrong stays on screen until you've dealt with it.
+            if s.renewal is .Unknown | .Newest | .Unreachable {
+                s.asked = asked
+                s.show_offer = true
+                s.ask(.Look)
+            }
+        }
+        .Renew => {
+            match s.renewal {
+                .Offered(version) => s.ask(.Renew(version.clone()))
+                .Failed { version, .. } => s.ask(.Renew(version.clone()))
+                _ => {}
+            }
+        }
+        .ShowOffer(open) => s.show_offer = open
         .ShowSetup(open) => {
             s.show_setup = open
             if open { s.tab = .Library }

@@ -22,6 +22,7 @@ pub fn draw(_win: ui.app.Main, s: State, mut v: ui.View<Msg>) {
             gap(mut v, "g1", 24.0)
             tabs(mut v, s)
             gap(mut v, "g2", 22.0)
+            if s.show_offer { offer(mut v, s) }
             match s.tab {
                 .Library => library(mut v, s, wide)
                 .Discover => discover(mut v, s, wide)
@@ -49,7 +50,7 @@ priv fn masthead(mut v: ui.View<Msg>, s: State) {
             bites(mut v, "bites", v.measure_text("BLOOD BANK", ui.Font.sized(50.0, ANTON)), 56.0, 6.6, 49.4)
         }
         v.space()
-        v.col("side", ui.Box { w: .Hug, h: .Fill }) { mut v =>
+        v.col("side", ui.Box { w: .Hug, h: .Fill, align: .End }) { mut v =>
             v.row("line", ui.Box { w: .Hug, gap: 9.0, align: .Center, h: .Fixed(24.0) }) { mut v =>
                 let fixes = s.setup.fixes()
                 if !fixes.is_empty() && !(s.show_setup && s.tab == .Library) {
@@ -59,8 +60,50 @@ priv fn masthead(mut v: ui.View<Msg>, s: State) {
                 write(mut v, "n", "apps", 14.0, TEXT, DIM)
                 write(mut v, "c", "[${s.apps.len()}]", 14.0, TEXT, SOFT)
             }
+            v.row("version", ui.Box { gap: 9.0, align: .Center, justify: .End, h: .Fixed(24.0) }) { mut v => version(mut v, s) }
         }
     }
+}
+
+/// This version, and what's known about a newer one.
+priv fn version(mut v: ui.View<Msg>, s: State) {
+    write(mut v, "v", VERSION, 13.0, TEXT, FAINT)
+    match s.renewal {
+        .Looking => write(mut v, "w", "looking…", 13.0, TEXT, FAINT)
+        .Newest => if s.asked { write(mut v, "w", "is the newest", 13.0, TEXT, FAINT) } else { link(mut v, "look", "check for updates", FAINT, .Look { asked: true }) }
+        .Offered(new) | .Failed { version: new, .. } => if !s.show_offer { link(mut v, "show", "$new is out", RED, .ShowOffer(true)) }
+        .Getting(_) | .Ready(_) => {}
+        .Unreachable => {
+            if s.asked { write(mut v, "w", "couldn't reach github", 13.0, TEXT, FAINT) }
+            link(mut v, "look", if s.asked { "try again" } else { "check for updates" }, FAINT, .Look { asked: true })
+        }
+        .Unknown => link(mut v, "look", "check for updates", FAINT, .Look { asked: true })
+    }
+}
+
+/// A newer Blood Bank, on every tab.
+priv fn offer(mut v: ui.View<Msg>, s: State) {
+    let bad = false
+    let (new, words) = match s.renewal {
+        .Offered(new) => (new.clone(), "blood bank $new is out. you have $VERSION.")
+        .Getting(new) => (new.clone(), "getting blood bank $new. it restarts by itself.")
+        .Ready(new) => (new.clone(), "blood bank $new is ready. it restarts when the build is done.")
+        .Failed { version, why } => {
+            bad = true
+            (version.clone(), why.clone())
+        }
+        _ => return
+    }
+    v.row("offer", ui.Box { gap: 20.0, align: .Center, pad: ui.Insets { left: 20.0, right: 20.0, top: 10.0, bottom: 10.0 }, style: v.style(ui.Style { bg: .Some(rgb(PANEL)) }) }) { mut v =>
+        v.row("s", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center }) { mut v => stamp(mut v, "s", "update", RED) }
+        para(mut v, "words", words, if bad { HOT } else { SOFT })
+        if s.renewal is .Offered(_) | .Failed { .. } {
+            link(mut v, "page", if bad || !s.can_renew { "get it yourself ↗" } else { "what's new ↗" }, SOFT, .Get("$RELEASES/tag/v$new"))
+            link(mut v, "later", "not now", DIM, .ShowOffer(false))
+            if s.can_renew { stamp_button(mut v, "go", if bad { "try again" } else { "update and restart" }, .Renew) }
+        }
+    }
+    gap(mut v, "go", 10.0)
 }
 
 priv fn tabs(mut v: ui.View<Msg>, s: State) {
@@ -153,21 +196,29 @@ priv fn setup(mut v: ui.View<Msg>, s: State) {
             }
             link(mut v, "later", "not now", DIM, .ShowSetup(false))
         }
-        for i in 0..fixes.len() { fix_row(mut v, fixes[i], i, s.copied) }
+        for i in 0..fixes.len() { fix_row(mut v, s, fixes[i], i) }
     }
 }
 
-priv fn fix_row(mut v: ui.View<Msg>, f: Fix, i: u64, copied: str) {
+priv fn fix_row(mut v: ui.View<Msg>, s: State, f: Fix, i: u64) {
+    let going = s.installing == f.what
+    let note = if s.installed == f.what && s.installing.is_empty() && !s.checking { s.install_note.clone() } else { "" }
+    let button = !f.steps.is_empty()
     v.row_ix(i, ui.Box { gap: 14.0 }) { mut v =>
-        // As far down as the words of the link at the end of the row.
-        let low = ui.Insets { top: 3.0 }
+        // As far down as the words of the button at the end of the row.
+        let low = ui.Insets { top: if button { 8.0 } else { 3.0 } }
         v.row("s", ui.Box { w: .Fixed(96.0), pad: low }) { mut v => stamp(mut v, "s", f.what, RED) }
         v.col("t", ui.Box { gap: 4.0, pad: low }) { mut v =>
             para(mut v, "why", f.why, SOFT)
-            if !f.command.is_empty() {
+            if going {
+                write(mut v, "going", "working on it. your system may ask for permission.", 14.0, TEXT, INK)
+            } else if !note.is_empty() {
+                para(mut v, "note", note, HOT)
+            }
+            if !f.command.is_empty() && !going && (!button || !note.is_empty()) {
                 v.row("run", ui.Box { gap: 14.0, align: .Center, h: .Fixed(24.0) }) { mut v =>
                     write(mut v, "c", f.command, 14.0, BOLD, INK)
-                    if copied == f.command {
+                    if s.copied == f.command {
                         write(mut v, "done", "copied. paste it in a terminal.", 14.0, TEXT, DIM)
                     } else {
                         link(mut v, "copy", "copy", RED, .Copy(f.command.clone()))
@@ -175,7 +226,19 @@ priv fn fix_row(mut v: ui.View<Msg>, f: Fix, i: u64, copied: str) {
                 }
             }
         }
-        if !f.page.is_empty() { link(mut v, "get", f.get, RED, .Get(f.page.clone())) }
+        // The way round, when there's no button or it didn't do.
+        if !f.page.is_empty() && (!button || !note.is_empty()) {
+            v.row("side", ui.Box { w: .Hug, h: .Fixed(34.0), align: if button { .Center } else { .Start } }) { mut v => link(mut v, "get", f.get, RED, .Get(f.page.clone())) }
+        }
+        if button {
+            v.row("act", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, justify: .End }) { mut v =>
+                if going {
+                    write(mut v, "wait", if f.act == "update" { "updating…" } else { "installing…" }, 14.0, TEXT, DIM)
+                } else if s.installing.is_empty() {
+                    stamp_button(mut v, "go", if note.is_empty() { f.act.clone() } else { "try again" }, .Install(f.what.clone()))
+                }
+            }
+        }
     }
 }
 

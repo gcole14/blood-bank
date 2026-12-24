@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     entry: "bank.main"
     toolchain: "0.0.22"
-    caps: [.Fs, .Env, .Process]
+    caps: [.Fs, .Env, .Process, .Stdio]
     test_caps: [.Fs, .Env, .Process, .Clock, .Random]
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

@@ -6,8 +6,13 @@ test "each system keeps the library where it keeps such things" {
     assert data_dir(.Linux, a) == "/u/.local/share/blood-bank"
     assert data_dir(.Linux, Around { user: "/u", data: "/x" }) == "/x/blood-bank"
     assert data_dir(.Windows, a) == "C:/Users/u/AppData/Local/Blood Bank"
-    assert search_path(.Windows, a) == "P;C:\\Users\\u\\AppData\\Local\\Programs\\Blood\\bin;C:\\Windows\\System32;C:\\Windows"
+    assert search_path(.Windows, a).starts_with("P;C:\\Users\\u\\AppData\\Local\\Programs\\Blood\\bin;C:\\Windows\\System32;C:\\Windows;")
     assert search_path(.Linux, a).starts_with("P:/u/.blood/bin:")
+    // Restarting hands the path on, and that doesn't make it longer.
+    for os in [std.os.Os.Windows, std.os.Os.Linux] {
+        let once = search_path(os, a)
+        assert search_path(os, Around { user: "/u", local: a.local.clone(), windows: a.windows.clone(), path: once.clone() }) == once
+    }
 }
 
 test "only windows gets a short store, one for each repository" {

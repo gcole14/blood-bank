@@ -1,17 +1,23 @@
 /// Blood Bank: finds, downloads, builds and opens programs written in Blood.
 namespace bank
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // An update is asked this before it replaces anything.
+    if std.sys.Env.arg(1) == .Some("--version") {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${version_line(VERSION)}\n").view_of())
+        return 0
+    }
     provide { ui.WindowHost, std.os.Libc } { run() }
     0
 }
 
 priv fn run() needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, std.os.Libc } {
-    let e = Engine.new(Home.find())
+    let e = Engine.new(Home.find(), own_place())
     defer Engine.close(move e)
     let s = State {}
     e.refresh(mut s)
     e.begin_check(mut s)
+    s.queue.push(.Look)
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.set_fonts(fonts(font_dir()))
@@ -28,6 +34,7 @@ priv fn run() needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, s
             r.invalidate_all()
         }
         if e.turn(mut s) { r.invalidate_all() }
+        if s.leave { break }
     }
 }
 
@@ -35,11 +42,20 @@ pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let spec = ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1040.0, h: 720.0 }, min: .Some(ui.app.Size { w: 860.0, h: 580.0 }) } }
     sh.window_with(ui.app.MAIN, "Blood Bank", spec)
     // Fast enough to follow a build, and nothing at all when there's nothing to follow.
-    if s.busy() || s.checking || (s.shelf is .Loading) {
+    sh.every("updates", std.time.millis(6 * 60 * 60 * 1000), .Look { asked: false })
+    if s.busy() || s.checking || (s.shelf is .Loading) || !s.installing.is_empty() || (s.renewal is .Looking | .Getting(_) | .Ready(_)) {
         sh.every("work", std.time.millis(100), .Tick)
     } else if !s.live.is_empty() {
         sh.every("live", std.time.millis(1000), .Tick)
     }
+}
+
+/// Where this copy is, if it's a packaged one. What `blood run` makes in a checkout isn't.
+priv fn own_place() -> Option<Place> needs { std.sys.Fs, std.os.Libc } {
+    let os = std.os.target()
+    let p = Place.of(os, std.os.self_path() ?? "") ?? return .None
+    let fonts = if os is .MacOs { "Contents/Resources/fonts" } else { "fonts" }
+    if std.sys.Fs.exists("${p.dir}/$fonts") ?? false { .Some(p) } else { .None }
 }
 
 /// The `fonts` folder shipped with the program, or `assets/fonts` in a checkout.

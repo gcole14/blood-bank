@@ -26,10 +26,16 @@ pub linear struct Engine {
     probes: Vec<Probe>
     check: Vec<std.sys.IoChild>
     running: Vec<Running>
+    renewer: Renewer
+    installer: Installer
 }
 
-pub fn Engine.new(move home: Home) -> Engine {
+/// `place` is where this copy of Blood Bank is, if it's one that can update itself.
+pub fn Engine.new(move home: Home, place: Option<Place> = .None) -> Engine {
+    let renewer = Renewer.new(place, home.windows)
     Engine {
+        renewer: move renewer
+        installer: Installer.new()
         home: move home
         job: .None
         work: Vec.new_linear<std.sys.IoChild>()
@@ -42,7 +48,9 @@ pub fn Engine.new(move home: Home) -> Engine {
 
 /// Stops the current job. Programs you opened stay open.
 pub fn Engine.close(move e: Engine) needs { std.sys.Process } {
-    let Engine { home: _, job: _, work, search, probes: _, check, running } = move e
+    let Engine { home: _, job: _, work, search, probes: _, check, running, renewer, installer } = move e
+    Renewer.close(move renewer)
+    Installer.close(move installer)
     Vec.drain_with(move work) { move c => std.sys.IoChild.abort(move c) }
     Vec.drain_with(move search) { move c => std.sys.IoChild.abort(move c) }
     Vec.drain_with(move check) { move c => std.sys.IoChild.abort(move c) }
@@ -53,7 +61,7 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Process } {
 }
 
 /// Leaves a child running on its own.
-priv fn let_go(move c: std.sys.IoChild) needs { std.sys.Process } {
+pub fn let_go(move c: std.sys.IoChild) needs { std.sys.Process } {
     match std.sys.IoChild.detach(move c) {
         .Ok(_) => {}
         // Only Windows can refuse, and then the child is still ours to end.
@@ -67,8 +75,10 @@ pub fn Engine.turn(mut e: Engine, mut s: State) -> bool needs { std.sys.Fs, std.
     let searched = e.turn_search(mut s)
     let checked = e.turn_check(mut s)
     let ended = e.turn_running(mut s)
+    let installed = e.turn_install(mut s)
+    let renewed = e.turn_renewal(mut s)
     let started = e.turn_queue(mut s)
-    worked || searched || checked || ended || started
+    worked || searched || checked || ended || installed || renewed || started
 }
 
 /// Reads the library from disk.
@@ -82,7 +92,7 @@ pub fn Engine.refresh(e: Engine, mut s: State) needs { std.sys.Fs } {
 
 /// Starts `argv` with Blood Bank's search path. Its program is found on that path first, because the
 /// system would look on its own.
-priv fn Engine.start(e: Engine, argv: Vec<str>, dir: str, move out: std.sys.Stream, detached: bool) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+pub fn Engine.start(e: Engine, argv: Vec<str>, dir: str, move out: std.sys.Stream, detached: bool) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let c = std.sys.command(e.home.which(argv[0]) ?? argv[0].clone())
     c.args = argv.slice(1, argv.len())
     c.cwd = dir.clone()
@@ -180,6 +190,9 @@ priv fn Engine.begin(mut e: Engine, mut s: State, move task: Task) needs { std.s
         .Browse(repo) => e.hand_over(mut s, repo.page())
         .Page(page) => e.hand_over(mut s, page)
         .Check => e.begin_check(mut s)
+        .Look => e.begin_look(mut s)
+        .Renew(version) => e.begin_renewal(mut s, version)
+        .Install(what) => e.begin_install(mut s, what)
         .Search(words) => e.begin_search(mut s, words)
     }
 }
@@ -242,7 +255,7 @@ priv fn Engine.next_step(mut e: Engine, mut s: State) needs { std.sys.Fs, std.sy
     }
 }
 
-priv fn exit_of(mut c: std.sys.IoChild) -> Option<std.sys.Exit> {
+pub fn exit_of(mut c: std.sys.IoChild) -> Option<std.sys.Exit> {
     // A child that can't be asked about any more is over.
     try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
 }
@@ -463,6 +476,9 @@ pub fn Engine.begin_check(mut e: Engine, mut s: State) needs { std.sys.Fs, std.s
     while (try e.check.pop_linear()).ok() is .Some(old) { std.sys.IoChild.abort(move old) }
     let _ = try std.sys.Fs.make_dir_all(e.home.root)
     s.setup.os = e.home.os
+    s.setup.root = e.home.root.clone()
+    s.setup.windows = e.home.windows.clone()
+    s.setup.helper = e.home.helper()
     s.setup.git = if e.home.which("git") is .Some(_) { .Have("") } else { .Missing }
     let probes: Vec<Probe> = [.Blood]
     // Without developer tools, a Mac's `clang` is a stub that only asks whether to install them.

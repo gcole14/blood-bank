@@ -21,6 +21,11 @@ pub struct Setup {
     /// Windows: Visual Studio's C++ libraries and linker.
     msvc: Part = .Unknown
     git: Part = .Unknown
+    /// What installs things here: `winget`, or a Linux package manager. "" when nothing does.
+    helper: str = ""
+    /// Blood Bank's folder, where installers are downloaded to, and `%SystemRoot%`.
+    root: str = ""
+    windows: str = ""
 }
 
 /// Something to install or update.
@@ -28,8 +33,12 @@ pub struct Setup {
 pub struct Fix {
     what: str
     why: str
-    /// A line to run in a terminal, if there's one that does it.
+    /// A line that does it in a terminal, if there is one.
     command: str = ""
+    /// The programs the button runs, one after the other. None, and there's no button.
+    steps: Vec<Vec<str>> = []
+    /// What the button says.
+    act: str = "install"
     /// A page to get it from, and the words that lead there.
     get: str = ""
     page: str = ""
@@ -102,19 +111,64 @@ priv fn small_number(text: str) -> u64 {
     n
 }
 
+/// Fills in how to install a package, when something here can.
+priv fn install_with(x: Setup, mut f: Fix, winget: str, linux: str, more: [str]) {
+    match x.os {
+        .Windows => {
+            f.command = "winget install $winget"
+            if x.helper != "winget" { return }
+            let argv: Vec<str> = [
+                "winget", "install", "--id", winget.clone(), "--exact", "--source", "winget", "--silent"
+                "--accept-source-agreements", "--accept-package-agreements", "--disable-interactivity"
+            ]
+            for m in more { argv.push(m.clone()) }
+            f.steps = [move argv]
+        }
+        // Git and Clang are both in these.
+        .MacOs => {
+            f.command = "xcode-select --install"
+            f.steps = [["xcode-select", "--install"]]
+        }
+        _ => {
+            for m in MANAGERS {
+                if m.0 != x.helper { continue }
+                f.command = "sudo ${m.0} ${m.1} $linux"
+                let argv: Vec<str> = ["pkexec", m.0.clone()]
+                for w in m.1.split(" ") { argv.push(w.clone()) }
+                argv.push(linux.clone())
+                f.steps = [move argv]
+            }
+            if f.steps.is_empty() { f.why = "${f.why} your package manager has it." }
+        }
+    }
+}
+
+/// Blood's own installer, from the same release as the Blood it installs. It checks what it downloads.
+priv fn blood_steps(x: Setup) -> Vec<Vec<str>> {
+    let (tag, version) = if x.latest.is_empty() { ("HEAD", "latest") } else { ("v${x.latest}", x.latest.clone()) }
+    let name = if x.os is .Windows { "install.ps1" } else { "install.sh" }
+    let file = "${x.root}/$name"
+    let get: Vec<str> = [
+        "curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--max-time", "60"
+        "--output", file.clone(), "https://raw.githubusercontent.com/anomalyco/blood/$tag/tools/install/$name"
+    ]
+    let run: Vec<str> = if x.os is .Windows {
+        ["${x.windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file, "-Version", version]
+    } else {
+        ["sh", file, "--version", version]
+    }
+    [move get, move run]
+}
+
 /// What to do about Clang. Blood wants 16, and Apple's 17 is the first made from that.
 priv fn clang_fix(x: Setup, why: str) -> Fix {
     let fix = Fix { what: "clang", why: why.clone() }
-    match x.os {
-        .Windows => {
-            fix.what = "llvm"
-            fix.command = "winget install LLVM.LLVM"
-            fix.get = "get llvm ↗"
-            fix.page = "https://github.com/llvm/llvm-project/releases/latest"
-        }
-        .MacOs => fix.command = "xcode-select --install"
-        _ => fix.why = "$why your package manager has it."
+    if x.os is .Windows {
+        fix.what = "llvm"
+        fix.get = "get llvm ↗"
+        fix.page = "https://github.com/llvm/llvm-project/releases/latest"
     }
+    install_with(x, mut fix, "LLVM.LLVM", "clang", [])
     fix
 }
 
@@ -124,15 +178,18 @@ pub fn Setup.fixes(x: Setup) -> Vec<Fix> {
     let windows = x.os is .Windows
     let guide = if windows { "https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md#install-it" } else { "https://github.com/anomalyco/blood#get-started" }
     match x.blood {
-        .Missing => out.push(Fix { what: "blood", why: "blood isn't installed, and nothing can be built without it.", get: "get blood ↗", page: guide.clone() })
+        .Missing => out.push(Fix { what: "blood", why: "blood isn't installed, and nothing can be built without it.", steps: blood_steps(x), get: "get blood ↗", page: guide.clone() })
         .Have(have) => if is_older(have, x.latest) {
             let fix = Fix { what: "blood", why: "you have blood $have, and ${x.latest} is out.", needed: false }
+            fix.act = "update"
+            fix.get = "update blood ↗"
+            fix.page = guide.clone()
             // On Windows Blood can't update itself: its installer is run again.
             if windows {
-                fix.get = "update blood ↗"
-                fix.page = guide.clone()
+                fix.steps = blood_steps(x)
             } else {
                 fix.command = "blood update"
+                fix.steps = [["blood", "update"]]
             }
             out.push(move fix)
         }
@@ -149,13 +206,21 @@ pub fn Setup.fixes(x: Setup) -> Vec<Fix> {
         .Unknown => {}
     }
     if x.msvc is .Missing {
-        out.push(Fix {
-            what: "c++ tools", why: "blood links with visual studio's c++ tools, and they aren't installed. pick “desktop development with c++” in the installer."
+        let fix = Fix {
+            what: "c++ tools", why: "blood links with visual studio's c++ tools, and they aren't installed. they take a few gigabytes, and installing them accepts microsoft's license."
             get: "get them ↗", page: "https://visualstudio.microsoft.com/visual-cpp-build-tools/"
-        })
+        }
+        install_with(x, mut fix, "Microsoft.VisualStudio.2022.BuildTools", "", [
+            "--override", "--passive --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+        ])
+        // Alone, that line would leave the c++ part out.
+        fix.command = ""
+        out.push(move fix)
     }
     if x.git is .Missing {
-        out.push(Fix { what: "git", why: "projects are downloaded with git, and it isn't installed.", get: "get git ↗", page: "https://git-scm.com/downloads" })
+        let fix = Fix { what: "git", why: "projects are downloaded with git, and it isn't installed.", get: "get git ↗", page: "https://git-scm.com/downloads" }
+        install_with(x, mut fix, "Git.Git", "git", [])
+        out.push(move fix)
     }
     out
 }

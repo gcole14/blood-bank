@@ -1,0 +1,209 @@
+/// Fetches an update and puts it in place of the running copy. Nothing of that copy is touched until
+/// the new one is downloaded, matches its checksum and has been started once.
+namespace bank
+
+@derive(Copy, Eq)
+priv enum RenewStep { Look, Get, Unpack, Try }
+
+/// The state of an update, inside `Engine`. At most one child at a time.
+pub linear struct Renewer {
+    place: Option<Place>
+    cpu: std.os.CpuArch
+    /// What's running now.
+    version: str
+    windows: str
+    step: RenewStep
+    want: str
+    child: Vec<std.sys.IoChild>
+}
+
+pub fn Renewer.new(place: Option<Place>, windows: str) -> Renewer {
+    Renewer {
+        place: place.clone(), cpu: std.os.host_cpu(), version: VERSION.clone(), windows: windows.clone()
+        step: .Look, want: "", child: Vec.new_linear<std.sys.IoChild>()
+    }
+}
+
+pub fn Renewer.close(move r: Renewer) needs { std.sys.Process } {
+    let Renewer { place: _, cpu: _, version: _, windows: _, step: _, want: _, child } = move r
+    Vec.drain_with(move child) { move c => std.sys.IoChild.abort(move c) }
+}
+
+/// It can replace itself: it's somewhere sensible, and releases have a file for this computer.
+pub fn Renewer.can(r: Renewer, os: std.os.Os) -> bool {
+    (r.place is .Some(_)) && (package_for(os, r.cpu, "0") is .Some(_))
+}
+
+priv fn Engine.renew_file(e: Engine) -> str { "${e.home.root}/update" }
+
+priv fn Engine.renew_with(mut e: Engine, mut s: State, step: RenewStep, argv: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let ran = try e.start(argv, e.home.root, .File { path: e.renew_file() }, false)
+    match move ran {
+        .Ok(c) => {
+            e.renewer.step = step
+            e.renewer.child.push_linear(move c)
+            true
+        }
+        .Err(err) => {
+            if step == .Look { s.renewal = .Unreachable } else { broken(mut s, e.renewer.want, "couldn't start ${argv[0]}: $err") }
+            false
+        }
+    }
+}
+
+priv fn broken(mut s: State, version: str, why: str) {
+    s.show_offer = true
+    s.renewal = .Failed { version: version.clone(), why: why.clone() }
+}
+
+pub fn Engine.begin_look(mut e: Engine, mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    if !e.renewer.child.is_empty() || (s.renewal is .Ready(_)) { return }
+    let _ = try std.sys.Fs.make_dir_all(e.home.root)
+    s.can_renew = e.renewer.can(e.home.os)
+    s.renewal = .Looking
+    let _ = e.renew_with(mut s, .Look, ["curl", "--silent", "--head", "--proto", "=https", "--max-time", "10", "$RELEASES/latest"])
+}
+
+pub fn Engine.begin_renewal(mut e: Engine, mut s: State, version: str) needs { std.sys.Fs, std.sys.Process } {
+    if !e.renewer.child.is_empty() || (s.renewal is .Ready(_)) { return }
+    let .Some(p) = e.renewer.place else { return }
+    let .Some(file) = package_for(e.home.os, e.renewer.cpu, version) else { return }
+    e.renewer.want = version.clone()
+    let _ = try std.sys.Fs.remove_tree(p.stage)
+    let made = try std.sys.Fs.make_dir_all("${p.stage}/new")
+    if made is .Err(_) {
+        return broken(mut s, version, "blood bank can't write where it's kept, ${parent(p.stage)}. move it to a folder of yours, or get the new one yourself.")
+    }
+    s.renewal = .Getting(version.clone())
+    let from = "$RELEASES/download/v$version"
+    let _ = e.renew_with(mut s, .Get, [
+        "curl", "--fail", "--fail-early", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https"
+        "--connect-timeout", "15", "--speed-limit", "1000", "--speed-time", "30"
+        "--output", "${p.stage}/sums", "$from/SHA256SUMS.txt", "--output", "${p.stage}/package", "$from/$file"
+    ])
+}
+
+pub fn Engine.turn_renewal(mut e: Engine, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if s.renewal is .Ready(_) {
+        // A restart now would end a build half way.
+        if e.job is .Some(_) || !s.queue.is_empty() || !e.installer.child.is_empty() { return false }
+        e.put_in_place(mut s)
+        return true
+    }
+    if e.renewer.child.is_empty() { return false }
+    let .Some(exit) = exit_of(mut e.renewer.child[0]) else { return false }
+    if (try e.renewer.child.pop_linear()).ok() is .Some(c) { let _ = try std.sys.IoChild.close_exit(move c) }
+    let fine = exit == .Code(0)
+    let said = std.sys.Fs.read_text(e.renew_file()) ?? ""
+    if e.renewer.step == .Look {
+        let latest = read_latest(said)
+        let now = if !fine { Renewal.Unreachable }
+            else if is_older(e.renewer.version, latest) { Renewal.Offered(latest) }
+            else { Renewal.Newest }
+        s.renewal = move now
+        // What the last update replaced, which couldn't be deleted while it was running.
+        if e.renewer.place is .Some(p) { let _ = try std.sys.Fs.remove_tree(p.stage) }
+        return true
+    }
+    let .Some(p) = e.renewer.place else { return false }
+    let version = e.renewer.want.clone()
+    let new = "${p.stage}/new/${package_top(e.home.os)}"
+    match e.renewer.step {
+        .Look => {}
+        .Get => {
+            if !fine {
+                broken(mut s, version, "couldn't download it. are you online?")
+                return true
+            }
+            let file = package_for(e.home.os, e.renewer.cpu, version) ?? ""
+            let list = std.sys.Fs.read_text("${p.stage}/sums") ?? ""
+            let bytes = std.sys.Fs.read("${p.stage}/package") ?? Vec.new<u8>()
+            if sum_for(list, file) != .Some(sha256_hex(bytes.view_of())) {
+                broken(mut s, version, "the download doesn't match its checksum, so it wasn't used.")
+                return true
+            }
+            let _ = e.renew_with(mut s, .Unpack, unpack(e.home.os, e.renewer.windows, "${p.stage}/package", "${p.stage}/new"))
+        }
+        .Unpack => {
+            let there = std.sys.Fs.exists("$new/${p.exe}") ?? false
+            if !fine || !there {
+                broken(mut s, version, "the download couldn't be unpacked.")
+                return true
+            }
+            let _ = e.renew_with(mut s, .Try, ["$new/${p.exe}", "--version"])
+        }
+        .Try => {
+            if fine && said.trim() == version_line(version) {
+                s.renewal = .Ready(version)
+            } else {
+                broken(mut s, version, "the new version doesn't run on this computer, so you still have the old one.")
+            }
+        }
+    }
+    true
+}
+
+/// Swaps the new files in and starts them. `s.leave` then ends this copy.
+priv fn Engine.put_in_place(mut e: Engine, mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(p) = e.renewer.place else { return }
+    let version = e.renewer.want.clone()
+    let new = "${p.stage}/new/${package_top(e.home.os)}"
+    let swapped = try swap_in(p, new)
+    if swapped is .Err(err) {
+        return broken(mut s, version, "couldn't replace the old version, so you still have it: $err")
+    }
+    let ran = try e.start(start_again(e.home.os, p), e.home.user, .Null, true)
+    match move ran {
+        .Ok(c) => {
+            let_go(move c)
+            s.leave = true
+        }
+        .Err(_) => broken(mut s, version, "it's updated, but couldn't start again. close blood bank and open it.")
+    }
+}
+
+/// Every file under `dir`, as paths from there.
+priv fn files_in(dir: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in std.sys.Fs.list(if under.is_empty() { dir.clone() } else { "$dir/$under" })? {
+        let path = if under.is_empty() { f.name.clone() } else { "$under/${f.name}" }
+        if f.kind is .Dir { files_in(dir, path, mut out)? } else { out.push(path) }
+    }
+}
+
+/// Puts `new` where `p` is and moves what was there to `p.stage`. Everything is a rename, which works
+/// while the program runs, and if one of them fails the others are undone.
+pub fn swap_in(p: Place, new: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = "${p.stage}/old"
+    let moves: Vec<(str, str)> = []
+    if p.whole {
+        moves.push((p.dir.clone(), "$old/${package_top(.MacOs)}"))
+        moves.push((new.clone(), p.dir.clone()))
+    } else {
+        // File by file: there may be things of yours in the same folder.
+        let files: Vec<str> = []
+        files_in(new, "", mut files)?
+        for f in files {
+            let there = std.sys.Fs.exists("${p.dir}/$f")?
+            if there {
+                if std.sys.Fs.read("${p.dir}/$f")? == std.sys.Fs.read("$new/$f")? { continue }
+                moves.push(("${p.dir}/$f", "$old/$f"))
+            }
+            moves.push(("$new/$f", "${p.dir}/$f"))
+        }
+    }
+    let done: u64 = 0
+    for m in moves {
+        let went = try {
+            std.sys.Fs.make_dir_all(parent(m.1))?
+            std.sys.Fs.rename(m.0, m.1)?
+        }
+        if went is .Err(err) {
+            while done > 0 {
+                done -= 1
+                let _ = try std.sys.Fs.rename(moves[done].1, moves[done].0)
+            }
+            fail err.clone()
+        }
+        done += 1
+    }
+}

@@ -40,6 +40,9 @@ test "only what's wrong is mentioned" {
     let fixes = old.fixes()
     assert fixes.len() == 2
     assert fixes[0].command == "blood update" && !fixes[0].needed
+    assert fixes[0].steps == [["blood", "update"]]
+    // Nothing here installs things, so there's a page or a command instead of a button.
+    assert fixes[1].steps.is_empty()
     assert fixes[1].why.contains("clang 14") && fixes[1].needed
     assert names(Setup { os: .MacOs, clang: .Have("16"), apple_clang: true }) == "clang "
     assert names(Setup { os: .MacOs, clang: .Have("16") }) == ""
@@ -52,4 +55,23 @@ test "clang is looked for where blood looks" {
     assert dirs.contains("C:\\Program Files\\LLVM\\bin")
     assert dirs.contains("C:\\Users\\u\\scoop\\apps\\llvm\\current\\bin")
     assert dirs.contains("C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin")
+}
+
+test "each system installs things its own way" {
+    let bare = Setup { os: .Windows, blood: .Missing, latest: "0.0.22", clang: .Missing, msvc: .Missing, git: .Missing, helper: "winget", root: "C:/x", windows: "C:\\Windows" }
+    let fixes = bare.fixes()
+    // Blood's installer comes from the release it installs.
+    assert fixes[0].steps.len() == 2
+    assert fixes[0].steps[0].contains("https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.ps1")
+    assert fixes[0].steps[1][0] == "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    assert fixes[0].steps[1].contains("C:/x/install.ps1") && fixes[0].steps[1].contains("0.0.22")
+    assert fixes[1].steps[0].contains("LLVM.LLVM") && fixes[1].command == "winget install LLVM.LLVM"
+    assert fixes[2].steps[0].contains("Microsoft.VisualStudio.2022.BuildTools") && fixes[2].steps[0].contains("--override")
+    assert fixes[3].steps[0].contains("Git.Git")
+    let apt = Setup { os: .Linux, clang: .Missing, helper: "apt-get" }.fixes()
+    assert apt[0].steps == [["pkexec", "apt-get", "install", "-y", "clang"]]
+    assert apt[0].command == "sudo apt-get install -y clang"
+    let arch = Setup { os: .Linux, git: .Missing, helper: "pacman" }.fixes()
+    assert arch[0].steps == [["pkexec", "pacman", "-S", "--noconfirm", "--needed", "git"]]
+    assert Setup { os: .MacOs, clang: .Missing }.fixes()[0].steps == [["xcode-select", "--install"]]
 }

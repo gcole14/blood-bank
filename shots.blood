@@ -27,11 +27,17 @@ pub fn main() -> u8 needs { std.sys.Fs } {
             bank.Found { full_name: "third/quiet", stargazers_count: 3, archived: true }
         ]
         shot("discover", move look)
-        shot("setup", bank.State { copied: "winget install LLVM.LLVM", setup: bank.Setup { os: .Windows, blood: .Have("0.0.19"), latest: "0.0.22", clang: .Missing, msvc: .Missing, git: .Missing } })
+        shot("setup", bank.State { copied: "winget install LLVM.LLVM", setup: bank.Setup { os: .Windows, blood: .Have("0.0.19"), latest: "0.0.22", clang: .Missing, msvc: .Missing, git: .Missing, helper: "winget" } })
+        shot("installing", bank.State { installing: "llvm", setup: bank.Setup { os: .Windows, blood: .Have("0.0.19"), latest: "0.0.22", clang: .Missing, helper: "winget" } })
+        shot("notinstalled", bank.State { installed: "llvm", install_note: "that didn't work: installer failed with exit code 1602", setup: bank.Setup { os: .Windows, blood: .Have("0.0.19"), latest: "0.0.22", clang: .Missing, helper: "winget" } })
         let old_blood = bank.Setup { os: .Linux, blood: .Have("0.0.19"), latest: "0.0.22" }
         let update = library_state()
         update.setup = bank.Setup { os: .Linux, blood: .Have("0.0.19"), latest: "0.0.22" }
         shot("update", move update)
+        let newer = library_state()
+        newer.renewal = .Offered("0.2.0")
+        newer.can_renew = true
+        shot("offer", move newer)
         shot("tools", bank.State { tab: .Tools, setup: old_blood })
     }
     0

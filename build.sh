@@ -8,6 +8,7 @@ set -eu
 cd "$(dirname "$0")"
 want=${1:-}
 version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+grep -q "VERSION: str = \"$version\"" renew.blood || { echo "build.sh: package.blood and renew.blood have different versions" >&2; exit 1; }
 blood=$(sed -n 's/^ *toolchain: "\(.*\)"/\1/p' package.blood)
 
 linux() {
@@ -122,6 +123,7 @@ PLIST
         cp -R "$app" /Applications/
         echo "installed /Applications/Blood Bank.app"
     else
+        ditto -c -k --keepParent "$app" "dist/blood-bank-$version-macos-$(uname -m).zip"
         echo "built $app"
     fi
 }
