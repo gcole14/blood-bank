@@ -1,0 +1,65 @@
+namespace bank
+
+priv fn send(mut s: State, move m: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, move m, mut cmds)
+}
+
+priv fn repo(link: str) -> Repo { Repo.parse(link) ?? Repo { owner: "", name: "" } }
+
+test "a link is queued once and the field is cleared" {
+    let s = State {}
+    send(mut s, .Link("https://github.com/o/r"))
+    send(mut s, .Add)
+    assert s.link == ""
+    assert s.queue == [Task.Fetch(repo("o/r"))]
+    send(mut s, .Link("O/R"))
+    send(mut s, .Add)
+    assert s.queue.len() == 1
+}
+
+test "a bad link stays in the field with a reason" {
+    let s = State {}
+    send(mut s, .Link("https://example.com/o/r"))
+    send(mut s, .Add)
+    assert s.link == "https://example.com/o/r"
+    assert !s.link_error.is_empty()
+    assert s.queue.is_empty()
+    send(mut s, .Link("o"))
+    assert s.link_error == ""
+}
+
+test "adding something already there shows it" {
+    let s = State { apps: [App { repo: repo("a/b") }, App { repo: repo("o/r") }] }
+    send(mut s, .Link("o/r"))
+    send(mut s, .Add)
+    assert s.picked == .Some(1)
+    assert s.queue.is_empty()
+}
+
+test "discover searches the first time it's shown" {
+    let s = State {}
+    send(mut s, .Show(.Discover))
+    send(mut s, .Show(.Library))
+    send(mut s, .Show(.Discover))
+    assert s.queue == [Task.Search("")]
+}
+
+test "removing asks first and picking takes the question back" {
+    let s = State { apps: [App { repo: repo("o/r") }], picked: .Some(0) }
+    send(mut s, .AskRemove(0))
+    assert s.ask_remove && s.queue.is_empty()
+    send(mut s, .Pick(0))
+    assert !s.ask_remove
+    send(mut s, .Remove(0))
+    assert s.queue == [Task.Remove(repo("o/r"))]
+}
+
+test "messages about things that are gone do nothing" {
+    let s = State {}
+    send(mut s, .Build { app: 3, program: 0 })
+    send(mut s, .Update(1))
+    send(mut s, .AddFound(9))
+    send(mut s, .Remove(2))
+    assert s.queue.is_empty()
+}

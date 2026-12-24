@@ -1,0 +1,90 @@
+/// Everything that differs between Windows, Linux and macOS. Each function takes the system as a
+/// value, so the rules for all three are tested on any one of them.
+namespace bank
+
+/// What the system says about where it keeps things.
+pub struct Around {
+    user: str = ""
+    path: str = ""
+    /// Windows: `%LOCALAPPDATA%` and `%SystemRoot%`.
+    local: str = ""
+    windows: str = ""
+    /// Linux: `$XDG_DATA_HOME`.
+    data: str = ""
+}
+
+pub fn slashes(path: str) -> str { std.text.replace(path, "\\", "/") }
+
+/// The folder Blood Bank keeps its library in.
+pub fn data_dir(os: std.os.Os, a: Around) -> str {
+    match os {
+        .Windows => "${slashes(a.local)}/Blood Bank"
+        .MacOs => "${a.user}/Library/Application Support/Blood Bank"
+        _ => if a.data.is_empty() { "${a.user}/.local/share/blood-bank" } else { "${a.data}/blood-bank" }
+    }
+}
+
+/// Where to look for `git`, `blood` and `curl`. An app opened from a desktop often gets a bare
+/// `PATH`, so the usual places come after it.
+pub fn search_path(os: std.os.Os, a: Around) -> str {
+    match os {
+        .Windows => "${a.path};${a.local}\\Programs\\Blood\\bin;${a.windows}\\System32;${a.windows}"
+        _ => "${a.path}:${a.user}/.blood/bin:${a.user}/.local/blood:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    }
+}
+
+pub fn path_mark(os: std.os.Os) -> str { if os is .Windows { ";" } else { ":" } }
+
+/// Where Blood looks for Clang on Windows when it isn't on the path. It uses these same folders.
+pub fn clang_dirs(os: std.os.Os, user: str) -> Vec<str> {
+    if !(os is .Windows) { return [] }
+    let out: Vec<str> = ["$user\\scoop\\apps\\llvm\\current\\bin", "C:\\Program Files\\LLVM\\bin"]
+    for year in ["18", "2026", "2022"] {
+        for edition in ["BuildTools", "Community", "Professional", "Enterprise", "Insiders"] {
+            for files in ["Program Files", "Program Files (x86)"] {
+                out.push("C:\\$files\\Microsoft Visual Studio\\$year\\$edition\\VC\\Tools\\Llvm\\x64\\bin")
+            }
+        }
+    }
+    out.push("C:\\Program Files (x86)\\LLVM\\bin")
+    out
+}
+
+/// Visual Studio's own way to find out what's installed. It's always here.
+pub const VSWHERE: str = "C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+
+/// The file name of a program.
+pub fn program_file(os: std.os.Os, name: str) -> str { if os is .Windows { "$name.exe" } else { name.clone() } }
+
+/// What opens a folder or a web page the way a double click would.
+pub fn opener(os: std.os.Os, what: str) -> Vec<str> {
+    match os {
+        .MacOs => ["open", what.clone()]
+        .Windows => if what.starts_with("https://") {
+            ["rundll32", "url.dll,FileProtocolHandler", what.clone()]
+        } else {
+            ["explorer", std.text.replace(what, "/", "\\")]
+        }
+        _ => ["xdg-open", what.clone()]
+    }
+}
+
+/// Terminals to try on Linux, and what each wants before the program.
+priv const TERMINALS: [(str, str); 8] = [
+    ("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"), ("kitty", "--")
+    ("alacritty", "-e"), ("foot", "--"), ("xfce4-terminal", "-x"), ("xterm", "-e")
+]
+
+/// The ways to run `binary` in a terminal window, best first. Only Linux has more than one.
+pub fn in_terminal(os: std.os.Os, binary: str) -> Vec<Vec<str>> {
+    match os {
+        .MacOs => [["open", "-a", "Terminal", binary.clone()]]
+        // `start` gives it a console of its own, and `/k` keeps that open until you close it.
+        .Windows => [["cmd", "/c", "start", "", "cmd", "/k", std.text.replace(binary, "/", "\\")]]
+        _ => {
+            let out: Vec<Vec<str>> = []
+            for t in TERMINALS { out.push([t.0.clone(), t.1.clone(), binary.clone()]) }
+            out
+        }
+    }
+}

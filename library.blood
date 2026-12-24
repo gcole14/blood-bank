@@ -1,0 +1,189 @@
+/// Blood Bank's folder on disk. There is no index file: what's in the library is what's in the
+/// folder, so the two can't disagree.
+///
+///     apps/<owner>/<name>/src   the repository
+///     apps/<owner>/<name>/bin   what `blood build` made, one file for each entry
+///     apps/<owner>/<name>/log   the output of the last job
+namespace bank
+
+pub struct Home {
+    root: str
+    /// Searched for `git`, `blood` and `curl`.
+    path: str
+    user: str = ""
+    os: std.os.Os = std.os.target()
+    /// `BLOOD_CC`, the compiler you told Blood to use.
+    cc: str = ""
+    /// The environment that programs start with, as `KEY=VALUE`, without `PATH`.
+    env: Vec<str> = []
+}
+
+pub fn Home.find() -> Home needs { std.sys.Env } {
+    let os = std.os.target()
+    let around = Around {
+        user: std.sys.Env.var(if os is .Windows { "USERPROFILE" } else { "HOME" }) ?? ""
+        path: std.sys.Env.var("PATH") ?? ""
+        local: std.sys.Env.var("LOCALAPPDATA") ?? ""
+        windows: std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        data: std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    }
+    let env: Vec<str> = []
+    for v in std.sys.Env.vars_bytes() {
+        if (try v.key.to_str()).ok() is .Some(key) && (try v.value.to_str()).ok() is .Some(value) {
+            // Windows spells it `Path`.
+            if lower(key) != "path" { env.push("$key=$value") }
+        }
+    }
+    Home {
+        root: std.sys.Env.var("BLOOD_BANK_HOME") ?? data_dir(os, around)
+        path: search_path(os, around)
+        user: around.user.clone()
+        os
+        cc: std.sys.Env.var("BLOOD_CC") ?? ""
+        env
+    }
+}
+
+pub fn Home.dir(h: Home, r: Repo) -> str { "${h.root}/apps/${r.owner}/${r.name}" }
+pub fn Home.src(h: Home, r: Repo) -> str { "${h.dir(r)}/src" }
+pub fn Home.log(h: Home, r: Repo) -> str { "${h.dir(r)}/log" }
+pub fn Home.binary(h: Home, r: Repo, entry: str) -> str { "${h.dir(r)}/bin/${program_file(h.os, entry)}" }
+
+/// Where Blood keeps what it knows while building `r`. Its own choice is a folder in the source, but
+/// the names it makes there are so long that Windows refuses them, so there it gets a short one.
+pub fn Home.store(h: Home, r: Repo) -> Option<str> {
+    if !(h.os is .Windows) { return .None }
+    let n: u64 = 0
+    let name = lower(r.slug())
+    for i in 0..name.len() { n = (n * 131 + name.byte(i).to_u64()) % 4_294_967_291 }
+    .Some("${h.root}/store/$n")
+}
+
+/// There while a download is running, so half of one never shows up in the library.
+pub fn Home.unfinished(h: Home, r: Repo) -> str { "${h.dir(r)}/unfinished" }
+
+/// Where the first `program` on the path is, or none.
+pub fn Home.which(h: Home, program: str) -> Option<str> needs { std.sys.Fs } {
+    let file = program_file(h.os, program)
+    for dir in h.path.split(path_mark(h.os)) {
+        // `cmd` takes a slash in its own path for an option.
+        let full = if h.os is .Windows { "$dir\\$file" } else { "$dir/$file" }
+        let there = std.sys.Fs.exists(full) ?? false
+        if there && !dir.is_empty() { return .Some(full) }
+    }
+    .None
+}
+
+/// The Clang that Blood will use, or none.
+pub fn Home.clang(h: Home) -> Option<str> needs { std.sys.Fs } {
+    if !h.cc.is_empty() { return .Some(h.cc.clone()) }
+    // Linux keeps several side by side, and Blood takes the newest.
+    if h.os is .Linux {
+        for back in 0..25u64 {
+            if h.which("clang-${40 - back}") is .Some(found) { return .Some(found) }
+        }
+    }
+    if h.which("clang") is .Some(found) { return .Some(found) }
+    for dir in clang_dirs(h.os, h.user) {
+        if std.sys.Fs.exists("$dir\\clang.exe") ?? false { return .Some("$dir\\clang.exe") }
+    }
+    .None
+}
+
+priv const MAX_MANIFEST: u64 = 262_144
+priv const MAX_DEPTH: u64 = 4
+priv const MAX_PROGRAMS: u64 = 40
+
+priv fn read_small(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if !(st.kind is .File) || st.len > MAX_MANIFEST { return .None }
+    (try std.sys.Fs.read_text(path)).ok()
+}
+
+priv fn folders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if (e.kind is .Dir) && !e.name.starts_with(".") { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Finds the programs under `dir`, the package nearest the top first.
+priv fn collect(h: Home, r: Repo, dir: str, build_dir: Option<str>, depth: u64, mut out: Vec<Program>) needs { std.sys.Fs } {
+    if out.len() >= MAX_PROGRAMS { return }
+    if read_small("$dir/package.blood") is .Some(text) {
+        let m = Manifest.read(text)
+        if m.entry is .Some(entry) {
+            out.push(Program {
+                entry: entry.clone()
+                dir: build_dir.clone() ?? dir.clone()
+                reach: m.reach()
+                limited: m.caps is .Some(_)
+                native: m.native
+                window: m.window
+                toolchain: m.toolchain.clone()
+                built: std.sys.Fs.exists(h.binary(r, entry)) ?? false
+            })
+        }
+    }
+    if depth >= MAX_DEPTH { return }
+    for name in folders(dir) {
+        collect(h, r, "$dir/$name", build_dir, depth + 1, mut out)
+    }
+}
+
+pub fn Home.programs(h: Home, r: Repo) -> Vec<Program> needs { std.sys.Fs } {
+    let src = h.src(r)
+    // Members of a workspace are built from its top folder.
+    let whole = std.sys.Fs.exists("$src/workspace.blood") ?? false
+    let out: Vec<Program> = []
+    collect(h, r, src, if whole { .Some(src.clone()) } else { .None }, 0, mut out)
+    out
+}
+
+/// Whether a Blood manifest is anywhere Blood Bank looks.
+pub fn Home.is_blood(h: Home, r: Repo) -> bool needs { std.sys.Fs } { any_manifest(h.src(r), 0) }
+
+priv fn any_manifest(dir: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists("$dir/package.blood") ?? false { return true }
+    if depth >= MAX_DEPTH { return false }
+    for name in folders(dir) {
+        if any_manifest("$dir/$name", depth + 1) { return true }
+    }
+    false
+}
+
+pub fn Home.apps(h: Home) -> Vec<App> needs { std.sys.Fs } {
+    let out: Vec<App> = []
+    for owner in folders("${h.root}/apps") {
+        for name in folders("${h.root}/apps/$owner") {
+            let repo = Repo { owner: owner.clone(), name: name.clone() }
+            let whole = !(std.sys.Fs.exists(h.unfinished(repo)) ?? false)
+            let there = std.sys.Fs.exists(h.src(repo)) ?? false
+            if whole && there {
+                let programs = h.programs(repo)
+                out.push(App { repo, programs })
+            }
+        }
+    }
+    out
+}
+
+/// The last `n` lines of a log that say something.
+pub fn tail(text: str, n: u64) -> Vec<str> {
+    let all = text.lines()
+    let kept: Vec<str> = []
+    for l in all {
+        let t = l.trim()
+        if !t.is_empty() { kept.push(t.clone()) }
+    }
+    let from = if kept.len() > n { kept.len() - n } else { 0 }
+    kept.slice(from, kept.len())
+}
+
+pub fn Home.log_tail(h: Home, r: Repo, n: u64) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(h.log(r)) ?? ""
+    tail(text, n)
+}

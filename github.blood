@@ -1,0 +1,45 @@
+/// Blood programs on GitHub, found by the `blood-lang` topic.
+namespace bank
+
+@derive(std.Json, Eq, Show)
+pub struct Found {
+    full_name: str
+    description: Option<str> = .None
+    stargazers_count: u64 = 0
+    fork: bool = false
+    archived: bool = false
+}
+
+@derive(std.Json)
+priv struct SearchPage { items: Vec<Found> }
+
+pub fn read_search(body: str) -> Vec<Found> fails { std.json.Bad } {
+    let page = std.json.decode<SearchPage>(body)?
+    let out: Vec<Found> = []
+    for f in move page.items {
+        if !f.archived { out.push(move f) }
+    }
+    out
+}
+
+/// Percent-encodes `s` for a query string.
+pub fn url_escape(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if word_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '.' {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn search_url(words: str) -> str {
+    let q = "topic:blood-lang ${words.trim()}"
+    "https://api.github.com/search/repositories?q=${url_escape(q.trim())}&sort=stars&order=desc&per_page=50"
+}

@@ -1,0 +1,246 @@
+/// What Blood Bank knows and how it changes. `on` never touches the disk or starts a program: it
+/// queues `Task`s, and `Engine` carries them out.
+namespace bank
+
+@derive(Eq, Show, Copy)
+pub enum Tab { Library, Discover, Tools }
+
+/// One thing in a repository that can be built and opened: a package with an `entry`.
+@derive(Eq, Show)
+pub struct Program {
+    entry: str
+    /// Where `blood build` runs.
+    dir: str
+    reach: CapSet = CapSet {}
+    /// The package lists its `caps`, so Blood holds it to them.
+    limited: bool = false
+    native: bool = false
+    window: bool = false
+    built: bool = false
+    /// The version of Blood it asks for.
+    toolchain: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct App { repo: Repo, programs: Vec<Program> = [] }
+
+@derive(Eq, Show)
+pub enum Task {
+    Fetch(Repo)
+    Update(Repo)
+    Build { repo: Repo, entry: str }
+    Open { repo: Repo, entry: str }
+    Stop { repo: Repo, entry: str }
+    Remove(Repo)
+    Reveal(Repo)
+    Browse(Repo)
+    Search(str)
+    /// Open a page of ours.
+    Page(str)
+    /// Look at what's installed again.
+    Check
+}
+
+/// The repository a task changes on disk, for the tasks that do.
+pub fn Task.touches(t: Task) -> Option<Repo> {
+    match t {
+        .Fetch(r) | .Update(r) | .Remove(r) => .Some(r.clone())
+        .Build { repo, .. } => .Some(repo.clone())
+        _ => .None
+    }
+}
+
+/// The job on screen, and the last thing it printed.
+@derive(Eq, Show)
+pub struct Work { task: Task, line: str = "" }
+
+@derive(Eq, Show)
+pub struct Trouble { what: str, log: Vec<str> = [] }
+
+@derive(Eq, Show)
+pub struct Live { repo: Repo, entry: str }
+
+@derive(Eq, Show)
+pub enum Shelf { Unread, Loading, Ready, Failed(str) }
+
+@derive(Eq, Show)
+pub enum Msg {
+    Show(Tab)
+    Link(str)
+    Add
+    Words(str)
+    Find
+    AddFound(u64)
+    Pick(u64)
+    Build { app: u64, program: u64 }
+    Open { app: u64, program: u64 }
+    Stop { app: u64, program: u64 }
+    Update(u64)
+    AskRemove(u64)
+    Remove(u64)
+    Keep
+    Reveal(u64)
+    Browse(u64)
+    BrowseFound(u64)
+    /// Open the page of a `Fix`, or copy its command.
+    Get(str)
+    Copy(str)
+    Check
+    ShowSetup(bool)
+    Dismiss
+    Tick
+}
+
+pub struct State {
+    tab: Tab = .Library
+    link: str = ""
+    link_error: str = ""
+    apps: Vec<App> = []
+    /// The app the library shows on the right.
+    picked: Option<u64> = .None
+    ask_remove: bool = false
+    words: str = ""
+    found: Vec<Found> = []
+    shelf: Shelf = .Unread
+    queue: Vec<Task> = []
+    work: Option<Work> = .None
+    live: Vec<Live> = []
+    trouble: Option<Trouble> = .None
+    setup: Setup = Setup {}
+    /// The setup panel is open, if there's anything to put in it.
+    show_setup: bool = true
+    checking: bool = false
+    /// Text on its way to the clipboard, and the last that got there.
+    copy: Option<str> = .None
+    copied: str = ""
+    beat: u64 = 0
+    art: Art = Art {}
+}
+
+pub fn State.busy(s: State) -> bool { s.work is .Some(_) || s.queue.len() > 0 }
+
+pub fn State.app_at(s: State, repo: Repo) -> Option<u64> {
+    for i in 0..s.apps.len() {
+        if s.apps[i].repo.same(repo) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn State.is_live(s: State, repo: Repo, entry: str) -> bool {
+    for l in s.live {
+        if l.entry == entry && l.repo.same(repo) { return true }
+    }
+    false
+}
+
+/// A job for `repo` is running or waiting.
+pub fn State.is_pending(s: State, repo: Repo) -> bool {
+    if s.work is .Some(w) && w.task.touches() is .Some(r) && r.same(repo) { return true }
+    for t in s.queue {
+        if t.touches() is .Some(r) && r.same(repo) { return true }
+    }
+    false
+}
+
+/// Queues `task` unless its repository already has a job, so a double click does nothing.
+priv fn State.ask(mut s: State, move task: Task) {
+    if task.touches() is .Some(repo) {
+        if s.is_pending(repo) { return }
+        s.trouble = .None
+    }
+    s.queue.push(move task)
+}
+
+priv fn State.search(mut s: State) {
+    s.shelf = .Loading
+    s.queue.push(.Search(s.words.clone()))
+}
+
+priv fn State.add(mut s: State, move repo: Repo) {
+    if s.app_at(repo) is .Some(i) {
+        s.picked = .Some(i)
+        s.tab = .Library
+        return
+    }
+    s.ask(.Fetch(move repo))
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Show(tab) => {
+            s.tab = tab
+            if tab == .Discover && (s.shelf is .Unread) { s.search() }
+        }
+        .Link(text) => {
+            s.link = move text
+            s.link_error = ""
+        }
+        .Add => {
+            s.trouble = .None
+            let repo = Repo.parse(s.link) catch {
+                e => {
+                    s.link_error = BadLink.message(e)
+                    return
+                }
+            }
+            s.link = ""
+            s.link_error = ""
+            s.add(move repo)
+        }
+        .Words(text) => s.words = move text
+        .Find => s.search()
+        .AddFound(i) => {
+            if i >= s.found.len() { return }
+            let link = s.found[i].full_name.clone()
+            if (try Repo.parse(link)).ok() is .Some(repo) { s.add(repo.clone()) }
+        }
+        .Pick(i) => {
+            s.ask_remove = false
+            if i < s.apps.len() { s.picked = .Some(i) }
+        }
+        .Build { app, program } => {
+            if s.choice(app, program) is .Some((repo, entry)) { s.ask(.Build { repo: repo.clone(), entry: entry.clone() }) }
+        }
+        .Open { app, program } => {
+            if s.choice(app, program) is .Some((repo, entry)) { s.ask(.Open { repo: repo.clone(), entry: entry.clone() }) }
+        }
+        .Stop { app, program } => {
+            if s.choice(app, program) is .Some((repo, entry)) { s.ask(.Stop { repo: repo.clone(), entry: entry.clone() }) }
+        }
+        .Update(i) => { if i < s.apps.len() { s.ask(.Update(s.apps[i].repo.clone())) } }
+        .AskRemove(_) => s.ask_remove = true
+        .Keep => s.ask_remove = false
+        .Remove(i) => {
+            s.ask_remove = false
+            if i < s.apps.len() { s.ask(.Remove(s.apps[i].repo.clone())) }
+        }
+        .Reveal(i) => { if i < s.apps.len() { s.ask(.Reveal(s.apps[i].repo.clone())) } }
+        .Browse(i) => { if i < s.apps.len() { s.ask(.Browse(s.apps[i].repo.clone())) } }
+        .BrowseFound(i) => {
+            if i >= s.found.len() { return }
+            let link = s.found[i].full_name.clone()
+            if (try Repo.parse(link)).ok() is .Some(repo) { s.ask(.Browse(repo.clone())) }
+        }
+        .Get(page) => s.ask(.Page(move page))
+        .Copy(text) => s.copy = .Some(move text)
+        .Check => {
+            s.copied = ""
+            s.checking = true
+            s.ask(.Check)
+        }
+        .ShowSetup(open) => {
+            s.show_setup = open
+            if open { s.tab = .Library }
+        }
+        .Dismiss => {
+            s.trouble = .None
+            s.ask_remove = false
+        }
+        .Tick => s.beat += 1
+    }
+}
+
+priv fn State.choice(s: State, app: u64, program: u64) -> Option<(Repo, str)> {
+    if app >= s.apps.len() || program >= s.apps[app].programs.len() { return .None }
+    .Some((s.apps[app].repo.clone(), s.apps[app].programs[program].entry.clone()))
+}

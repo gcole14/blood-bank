@@ -1,0 +1,21 @@
+namespace bank
+
+test "a search page is read, whatever else github puts in it" {
+    let found = read_search(r#"{"total_count": 2, "items": [
+        {"id": 1, "full_name": "orhun/batatui", "description": "terminal \"ui\"", "stargazers_count": 68, "fork": false, "archived": false, "owner": {"login": "orhun"}},
+        {"id": 2, "full_name": "a/quiet", "description": null, "stargazers_count": 0, "fork": false, "archived": false},
+        {"id": 3, "full_name": "a/old", "description": "x", "stargazers_count": 9, "fork": false, "archived": true}
+    ]}"#)?
+    assert found.len() == 2
+    assert found[0].full_name == "orhun/batatui" && found[0].stargazers_count == 68
+    assert found[1].description is .None
+}
+
+test "a page that isn't json is an error" {
+    assert (try read_search("<html>")).is_err()
+}
+
+test "search words can't add parameters" {
+    assert search_url("") == "https://api.github.com/search/repositories?q=topic%3Ablood-lang&sort=stars&order=desc&per_page=50"
+    assert search_url("a&b=c d").contains("q=topic%3Ablood-lang%20a%26b%3Dc%20d&sort")
+}

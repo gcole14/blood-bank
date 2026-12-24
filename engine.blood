@@ -1,0 +1,545 @@
+/// Carries out `Task`s. Every program is started directly with an argument list, never through a
+/// shell, and `turn` only ever looks at a child process: it doesn't wait for one.
+///
+/// Downloads go through the system's `git` and `curl`, because Blood's own TLS is unaudited and
+/// what arrives here gets compiled and run.
+namespace bank
+
+@derive(Copy)
+priv enum Goal { Fetch, Update, Build }
+
+priv struct Job { goal: Goal, repo: Repo, steps: Vec<Vec<str>>, dir: str }
+
+/// One question about this computer, answered by a program it has.
+@derive(Copy, Eq)
+priv enum Probe { Blood, Latest, Xcode, Clang, Msvc }
+
+priv linear struct Running { repo: Repo, entry: str, child: std.sys.IoChild }
+
+pub linear struct Engine {
+    home: Home
+    job: Option<Job>
+    /// At most one job and one search at a time.
+    work: Vec<std.sys.IoChild>
+    search: Vec<std.sys.IoChild>
+    /// The questions left, and the child answering the first.
+    probes: Vec<Probe>
+    check: Vec<std.sys.IoChild>
+    running: Vec<Running>
+}
+
+pub fn Engine.new(move home: Home) -> Engine {
+    Engine {
+        home: move home
+        job: .None
+        work: Vec.new_linear<std.sys.IoChild>()
+        search: Vec.new_linear<std.sys.IoChild>()
+        probes: []
+        check: Vec.new_linear<std.sys.IoChild>()
+        running: Vec.new_linear<Running>()
+    }
+}
+
+/// Stops the current job. Programs you opened stay open.
+pub fn Engine.close(move e: Engine) needs { std.sys.Process } {
+    let Engine { home: _, job: _, work, search, probes: _, check, running } = move e
+    Vec.drain_with(move work) { move c => std.sys.IoChild.abort(move c) }
+    Vec.drain_with(move search) { move c => std.sys.IoChild.abort(move c) }
+    Vec.drain_with(move check) { move c => std.sys.IoChild.abort(move c) }
+    Vec.drain_with(move running) { move r =>
+        let Running { repo: _, entry: _, child } = move r
+        let_go(move child)
+    }
+}
+
+/// Leaves a child running on its own.
+priv fn let_go(move c: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move c) {
+        .Ok(_) => {}
+        // Only Windows can refuse, and then the child is still ours to end.
+        .Err(std.sys.IoDetachError { child, error: _ }) => std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Looks at every child once and starts what's next. True when the window has something new.
+pub fn Engine.turn(mut e: Engine, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let worked = e.turn_work(mut s)
+    let searched = e.turn_search(mut s)
+    let checked = e.turn_check(mut s)
+    let ended = e.turn_running(mut s)
+    let started = e.turn_queue(mut s)
+    worked || searched || checked || ended || started
+}
+
+/// Reads the library from disk.
+pub fn Engine.refresh(e: Engine, mut s: State) needs { std.sys.Fs } {
+    let was = s.picked
+    let kept: Option<Repo> = if was is .Some(i) && i < s.apps.len() { .Some(s.apps[i].repo.clone()) } else { .None }
+    s.apps = e.home.apps()
+    s.picked = if kept is .Some(r) { s.app_at(r) } else { .None }
+    if (s.picked is .None) && !s.apps.is_empty() { s.picked = .Some(0) }
+}
+
+/// Starts `argv` with Blood Bank's search path. Its program is found on that path first, because the
+/// system would look on its own.
+priv fn Engine.start(e: Engine, argv: Vec<str>, dir: str, move out: std.sys.Stream, detached: bool) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command(e.home.which(argv[0]) ?? argv[0].clone())
+    c.args = argv.slice(1, argv.len())
+    c.cwd = dir.clone()
+    let env = e.home.env.clone()
+    env.push("PATH=${e.home.path}")
+    // Git fails instead of asking for a password in a terminal nobody can see.
+    if argv[0] == "git" { env.push("GIT_TERMINAL_PROMPT=0") }
+    c.env = .Some(env)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: move out, stderr: .MergeStdout
+        own_group: true, reset_sigpipe: true, detached
+    }
+    std.sys.spawn_io(c, opts)?
+}
+
+priv fn fail_with(mut s: State, move what: str, move log: Vec<str>) {
+    s.trouble = .Some(Trouble { what: move what, log: move log })
+}
+
+// The queue.
+
+priv fn Engine.turn_queue(mut e: Engine, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if s.queue.is_empty() { return false }
+    let waiting: Vec<Task> = []
+    let started = false
+    for task in move std.mem.take(mut s.queue) {
+        // One job at a time: a second build would only slow down the first.
+        if task.touches() is .Some(_) && (e.job is .Some(_)) {
+            waiting.push(move task)
+        } else {
+            e.begin(mut s, move task)
+            started = true
+        }
+    }
+    s.queue = move waiting
+    started
+}
+
+priv fn Engine.begin(mut e: Engine, mut s: State, move task: Task) needs { std.sys.Fs, std.sys.Process } {
+    let shown = task.clone()
+    match move task {
+        .Fetch(repo) => {
+            let dir = e.home.dir(repo)
+            let _ = try std.sys.Fs.remove_tree(e.home.src(repo))
+            let made = try std.sys.Fs.make_dir_all(dir)
+            if made is .Err(err) { return fail_with(mut s, "couldn't make a folder for ${repo.slug()}.", ["$err"]) }
+            let marked = try std.sys.write_text(e.home.unfinished(repo), "")
+            if marked is .Err(err) { return fail_with(mut s, "couldn't write to $dir.", ["$err"]) }
+            // Blood wants the line endings the author wrote, which git changes on Windows.
+            let clone: Vec<str> = [
+                "git", "clone", "--depth", "1", "--config", "core.autocrlf=false", "--config", "core.longpaths=true"
+                "--", "${repo.page()}.git", e.home.src(repo)
+            ]
+            e.begin_job(mut s, shown, Job { goal: .Fetch, repo: repo.clone(), steps: [move clone], dir })
+        }
+        .Update(repo) => {
+            if still_open(mut s, repo) { return }
+            let dir = e.home.src(repo)
+            // The clone is Blood Bank's own copy, so it follows GitHub even after a force push.
+            let steps: Vec<Vec<str>> = [["git", "fetch", "--depth", "1", "origin", "HEAD"], ["git", "reset", "--hard", "FETCH_HEAD"]]
+            e.begin_job(mut s, shown, Job { goal: .Update, repo: repo.clone(), steps, dir })
+        }
+        .Build { repo, entry } => {
+            let dir = ""
+            for p in e.home.programs(repo) { if p.entry == entry { dir = p.dir.clone() } }
+            if dir.is_empty() { return fail_with(mut s, "$entry isn't in ${repo.slug()} any more.", []) }
+            if e.home.which("blood") is .None {
+                s.setup.blood = .Missing
+                s.show_setup = true
+                return fail_with(mut s, "blood isn't installed, so there's nothing to build with.", [])
+            }
+            let _ = try std.sys.Fs.make_dir_all("${e.home.dir(repo)}/bin")
+            let build: Vec<str> = ["blood", "build", entry.clone(), "-o", e.home.binary(repo, entry)]
+            if e.home.store(repo) is .Some(store) {
+                let _ = try std.sys.Fs.make_dir_all(store)
+                build.push("--db")
+                build.push(store.clone())
+            }
+            // `blood build` won't download the packages a project uses. This does, and checks them.
+            let steps: Vec<Vec<str>> = []
+            if std.sys.Fs.exists("$dir/package.lock") ?? false { steps.push(["blood", "pkg", "fetch"]) }
+            steps.push(move build)
+            e.begin_job(mut s, shown, Job { goal: .Build, repo: repo.clone(), steps, dir })
+        }
+        .Remove(repo) => {
+            if still_open(mut s, repo) { return }
+            let gone = try std.sys.Fs.remove_tree(e.home.dir(repo))
+            if gone is .Err(err) { fail_with(mut s, "couldn't remove all of ${repo.slug()}.", ["$err"]) }
+            if e.home.store(repo) is .Some(store) { let _ = try std.sys.Fs.remove_tree(store) }
+            e.refresh(mut s)
+        }
+        .Open { repo, entry } => e.open(mut s, repo, entry)
+        .Stop { repo, entry } => e.stop(mut s, repo, entry)
+        .Reveal(repo) => e.hand_over(mut s, e.home.src(repo))
+        .Browse(repo) => e.hand_over(mut s, repo.page())
+        .Page(page) => e.hand_over(mut s, page)
+        .Check => e.begin_check(mut s)
+        .Search(words) => e.begin_search(mut s, words)
+    }
+}
+
+/// A program that's open can't lose its files: Windows won't delete them.
+priv fn still_open(mut s: State, repo: Repo) -> bool {
+    for l in s.live {
+        if l.repo.same(repo) {
+            fail_with(mut s, "${l.entry} is still open. stop it first.", [])
+            return true
+        }
+    }
+    false
+}
+
+/// Opens a folder or a web page with whatever the system uses for it.
+priv fn Engine.hand_over(e: Engine, mut s: State, what: str) needs { std.sys.Fs, std.sys.Process } {
+    let ran = try e.start(opener(e.home.os, what), "", .Null, true)
+    match move ran {
+        .Ok(c) => let_go(move c)
+        .Err(err) => fail_with(mut s, "couldn't open $what.", ["$err"])
+    }
+}
+
+// Fetching, updating and building.
+
+priv fn Engine.begin_job(mut e: Engine, mut s: State, move shown: Task, move job: Job) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.write_text(e.home.log(job.repo), "")
+    s.work = .Some(Work { task: move shown })
+    e.job = .Some(move job)
+    e.next_step(mut s)
+}
+
+/// Starts the job's next step, or finishes the job when there are none left.
+priv fn Engine.next_step(mut e: Engine, mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(job) = std.mem.take(mut e.job) else { return }
+    if job.steps.is_empty() {
+        s.work = .None
+        e.finish(mut s, job)
+        return
+    }
+    let argv = job.steps[0].clone()
+    let rest = job.steps.slice(1, job.steps.len())
+    let log = e.home.log(job.repo)
+    let ran = try e.start(argv, job.dir, .File { path: log, append: true }, false)
+    match move ran {
+        .Ok(c) => {
+            e.work.push_linear(move c)
+            e.job = .Some(Job { goal: job.goal, repo: job.repo.clone(), steps: move rest, dir: job.dir.clone() })
+        }
+        .Err(err) => {
+            s.work = .None
+            if job.goal is .Fetch { let _ = try std.sys.Fs.remove_tree(e.home.dir(job.repo)) }
+            if e.home.which(argv[0]) is .None {
+                fail_with(mut s, "${argv[0]} isn't installed.", [])
+            } else {
+                fail_with(mut s, "couldn't start ${argv[0]}.", ["$err"])
+            }
+        }
+    }
+}
+
+priv fn exit_of(mut c: std.sys.IoChild) -> Option<std.sys.Exit> {
+    // A child that can't be asked about any more is over.
+    try { c.try_wait()? } catch { std.sys.IoError { .. } => .Some(.Unknown) }
+}
+
+priv fn Engine.turn_work(mut e: Engine, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if e.work.is_empty() { return false }
+    let repo = if e.job is .Some(j) { j.repo.clone() } else { return false }
+    let ended = exit_of(mut e.work[0])
+    let .Some(exit) = ended else {
+        let last = e.home.log_tail(repo, 1)
+        let line = if last.is_empty() { "" } else { last[0].clone() }
+        if s.work is .Some(w) && w.line != line {
+            s.work = .Some(Work { task: w.task.clone(), line })
+            return true
+        }
+        return false
+    }
+    if (try e.work.pop_linear()) is .Ok(c) { let _ = try std.sys.IoChild.close_exit(move c) }
+    if exit == .Code(0) {
+        e.next_step(mut s)
+    } else {
+        e.give_up(mut s, repo)
+    }
+    true
+}
+
+priv fn Engine.give_up(mut e: Engine, mut s: State, repo: Repo) needs { std.sys.Fs, std.sys.Process } {
+    let doing = if s.work is .Some(w) { w.task.clone() } else { Task.Fetch(repo.clone()) }
+    let what = match doing {
+        .Fetch(r) => "git couldn't download ${r.slug()}."
+        .Update(r) => "git couldn't update ${r.slug()}."
+        .Build { entry, .. } => "$entry didn't build."
+        _ => "that didn't work."
+    }
+    let log = e.home.log_tail(repo, 8)
+    if (doing is .Build { .. }) && says(log, "automatic install is not yet supported") {
+        let wants = ""
+        if doing is .Build { entry, .. } {
+            for p in e.home.programs(repo) { if p.entry == entry { wants = p.toolchain.clone() ?? "" } }
+        }
+        let version = if wants.is_empty() { "another version of blood than yours" } else { "blood $wants" }
+        let have = if s.setup.blood is .Have(v) && !wants.is_empty() { ", and you have $v" } else { "" }
+        what = "$what it asks for $version$have. on windows you have to install that yourself."
+    }
+    if (doing is .Build { .. }) && says(log, "could not start clang") {
+        what = "$what blood compiles with clang, and couldn't find it."
+        // The setup panel says the rest, in fewer words than Blood.
+        log = []
+        s.show_setup = true
+        e.begin_check(mut s)
+    }
+    if (doing is .Build { .. }) && says(log, "inline assembly is disabled") {
+        what = "$what blood can't build window apps like this one on linux yet (anomalyco/blood issue 229)."
+    }
+    if (doing is .Fetch(_)) && is_missing(log) {
+        fail_with(mut s, "github has no public repository called ${repo.slug()}.", [])
+    } else {
+        fail_with(mut s, what, move log)
+    }
+    s.work = .None
+    e.job = .None
+    if doing is .Fetch(r) { let _ = try std.sys.Fs.remove_tree(e.home.dir(r)) }
+}
+
+priv fn says(log: Vec<str>, words: str) -> bool {
+    for l in log { if l.contains(words) { return true } }
+    false
+}
+
+/// GitHub doesn't say a repository is missing. It asks who you are, in case it's private.
+priv fn is_missing(log: Vec<str>) -> bool {
+    says(log, "could not read Username") || says(log, "Repository not found")
+}
+
+priv fn Engine.finish(mut e: Engine, mut s: State, job: Job) needs { std.sys.Fs } {
+    let repo = job.repo.clone()
+    match job.goal {
+        .Fetch => {
+            let kept = try std.sys.Fs.remove(e.home.unfinished(repo))
+            if kept is .Err(err) { fail_with(mut s, "couldn't keep ${repo.slug()}.", ["$err"]) }
+            if !e.home.is_blood(repo) {
+                let _ = try std.sys.Fs.remove_tree(e.home.dir(repo))
+                fail_with(mut s, "${repo.slug()} has no package.blood, so it isn't a blood project.", [])
+            }
+        }
+        // What was built came from the old source.
+        .Update => { let _ = try std.sys.Fs.remove_tree("${e.home.dir(repo)}/bin") }
+        .Build => {}
+    }
+    e.refresh(mut s)
+    if (job.goal is .Fetch) && s.app_at(repo) is .Some(i) { s.picked = .Some(i) }
+}
+
+// Programs you opened.
+
+priv fn Engine.open(mut e: Engine, mut s: State, repo: Repo, entry: str) needs { std.sys.Fs, std.sys.Process } {
+    if s.is_live(repo, entry) { return }
+    let binary = e.home.binary(repo, entry)
+    let window = false
+    for p in e.home.programs(repo) { if p.entry == entry { window = p.window } }
+    // A terminal program needs a terminal to run in, and that is where it's stopped, too.
+    let argv: Vec<str> = []
+    if window {
+        argv = [binary]
+    } else {
+        for way in in_terminal(e.home.os, binary) {
+            if argv.is_empty() && (e.home.which(way[0]) is .Some(_)) { argv = way.clone() }
+        }
+        if argv.is_empty() { return fail_with(mut s, "$entry runs in a terminal, and there isn't one here.", []) }
+    }
+    let ran = try e.start(argv, e.home.user, .File { path: e.home.log(repo) }, true)
+    match move ran {
+        .Ok(c) => {
+            if window { s.live.push(Live { repo: repo.clone(), entry: entry.clone() }) }
+            e.running.push_linear(Running { repo: repo.clone(), entry: entry.clone(), child: move c })
+        }
+        .Err(err) => fail_with(mut s, "couldn't open $entry.", ["$err"])
+    }
+}
+
+priv fn drop_live(mut s: State, repo: Repo, entry: str) {
+    s.live = s.live.filter { l => !(l.entry == entry && l.repo.same(repo)) }
+}
+
+priv fn Engine.stop(mut e: Engine, mut s: State, repo: Repo, entry: str) needs { std.sys.Process } {
+    let keep = Vec.new_linear<Running>()
+    while (try e.running.pop_linear()).ok() is .Some(r) {
+        if r.entry == entry && r.repo.same(repo) {
+            let Running { repo: _, entry: _, child } = move r
+            std.sys.IoChild.abort(move child)
+        } else {
+            keep.push_linear(move r)
+        }
+    }
+    let old = std.mem.replace(mut e.running, move keep)
+    Vec.drain_with(move old) { move r => end_running(move r) }
+    drop_live(mut s, repo, entry)
+}
+
+priv fn end_running(move r: Running) needs { std.sys.Process } {
+    let Running { repo: _, entry: _, child } = move r
+    let _ = try std.sys.IoChild.close_exit(move child)
+}
+
+priv fn Engine.turn_running(mut e: Engine, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let changed = false
+    let i: u64 = 0
+    while i < e.running.len() {
+        if exit_of(mut e.running[i].child) is .Some(exit) {
+            changed = true
+            // Swap it to the end, the one place a linear Vec can give something up from.
+            let last = e.running.len() - 1
+            e.running.swap(i, last)
+            if (try e.running.pop_linear()).ok() is .Some(r) {
+                drop_live(mut s, r.repo, r.entry)
+                if exit != .Code(0) {
+                    fail_with(mut s, "${r.entry} stopped with $exit.", e.home.log_tail(r.repo, 8))
+                }
+                end_running(move r)
+            }
+        } else {
+            i += 1
+        }
+    }
+    changed
+}
+
+// Discover.
+
+priv fn Engine.search_file(e: Engine) -> str { "${e.home.root}/search.json" }
+
+priv fn Engine.begin_search(mut e: Engine, mut s: State, words: str) needs { std.sys.Fs, std.sys.Process } {
+    while (try e.search.pop_linear()).ok() is .Some(old) { std.sys.IoChild.abort(move old) }
+    let _ = try std.sys.Fs.make_dir_all(e.home.root)
+    let argv: Vec<str> = [
+        "curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--max-time", "20"
+        "--header", "Accept: application/vnd.github+json", "--output", e.search_file(), search_url(words)
+    ]
+    let ran = try e.start(argv, "", .Null, false)
+    match move ran {
+        .Ok(c) => {
+            e.search.push_linear(move c)
+            s.shelf = .Loading
+        }
+        .Err(err) => s.shelf = .Failed("couldn't start curl: $err")
+    }
+}
+
+priv fn Engine.turn_search(mut e: Engine, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if e.search.is_empty() { return false }
+    let .Some(exit) = exit_of(mut e.search[0]) else { return false }
+    if (try e.search.pop_linear()).ok() is .Some(c) { let _ = try std.sys.IoChild.close_exit(move c) }
+    s.shelf = match exit {
+        .Code(0) => {
+            let body = std.sys.Fs.read_text(e.search_file()) ?? ""
+            match try read_search(body) {
+                .Ok(found) => {
+                    s.found = found.clone()
+                    .Ready
+                }
+                .Err(_) => .Failed("github sent something that isn't a list of repositories.")
+            }
+        }
+        // curl's code for a 4xx or 5xx answer.
+        .Code(22) => .Failed("github said no. it allows 10 searches a minute, so wait a little and try again.")
+        .Code(28) => .Failed("github took too long to answer.")
+        _ => .Failed("couldn't reach github. are you online?")
+    }
+    true
+}
+
+// What's installed.
+
+priv fn Engine.check_file(e: Engine) -> str { "${e.home.root}/check" }
+
+/// Asks everything again. Each answer shows as it comes, and one that doesn't come changes nothing.
+pub fn Engine.begin_check(mut e: Engine, mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    while (try e.check.pop_linear()).ok() is .Some(old) { std.sys.IoChild.abort(move old) }
+    let _ = try std.sys.Fs.make_dir_all(e.home.root)
+    s.setup.os = e.home.os
+    s.setup.git = if e.home.which("git") is .Some(_) { .Have("") } else { .Missing }
+    let probes: Vec<Probe> = [.Blood]
+    // Without developer tools, a Mac's `clang` is a stub that only asks whether to install them.
+    if e.home.os is .MacOs { probes.push(.Xcode) }
+    probes.push(.Clang)
+    if e.home.os is .Windows { probes.push(.Msvc) }
+    probes.push(.Latest)
+    e.probes = move probes
+    s.checking = true
+    e.next_probe(mut s)
+}
+
+/// Starts the first question that needs a program to answer it.
+priv fn Engine.next_probe(mut e: Engine, mut s: State) needs { std.sys.Fs, std.sys.Process } {
+    while !e.probes.is_empty() {
+        let argv: Vec<str> = []
+        match e.probes[0] {
+            .Blood => {
+                if e.home.which("blood") is .Some(_) { argv = ["blood", "--version"] } else { s.setup.blood = .Missing }
+            }
+            .Xcode => argv = ["xcode-select", "-p"]
+            .Clang => {
+                if e.home.clang() is .Some(cc) { argv = [cc, "--version"] } else { s.setup.clang = .Missing }
+            }
+            .Msvc => {
+                if std.sys.Fs.exists(VSWHERE) ?? false {
+                    argv = [
+                        VSWHERE.clone(), "-latest", "-prerelease", "-products", "*"
+                        "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"
+                    ]
+                } else {
+                    s.setup.msvc = .Missing
+                }
+            }
+            // Only the headers: the page this points to has the version in its address.
+            .Latest => argv = [
+                "curl", "--silent", "--head", "--proto", "=https", "--max-time", "10"
+                "https://github.com/anomalyco/blood/releases/latest"
+            ]
+        }
+        if !argv.is_empty() {
+            let ran = try e.start(argv, e.home.root, .File { path: e.check_file() }, false)
+            if move ran is .Ok(c) {
+                e.check.push_linear(move c)
+                return
+            }
+        }
+        e.probes = e.probes.slice(1, e.probes.len())
+    }
+    s.checking = false
+}
+
+priv fn Engine.turn_check(mut e: Engine, mut s: State) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if e.check.is_empty() { return false }
+    let .Some(exit) = exit_of(mut e.check[0]) else { return false }
+    if (try e.check.pop_linear()).ok() is .Some(c) { let _ = try std.sys.IoChild.close_exit(move c) }
+    let probe = e.probes[0]
+    e.probes = e.probes.slice(1, e.probes.len())
+    let said = std.sys.Fs.read_text(e.check_file()) ?? ""
+    let fine = exit == .Code(0)
+    match probe {
+        .Blood => s.setup.blood = if fine { read_blood(said) } else { .Unknown }
+        .Latest => {
+            let latest = read_latest(said)
+            if fine && !latest.is_empty() { s.setup.latest = latest }
+        }
+        .Xcode => if !fine {
+            s.setup.clang = .Missing
+            e.probes = e.probes.filter { p => p != Probe.Clang }
+        }
+        .Clang => {
+            let (clang, apple) = read_clang(said)
+            s.setup.clang = if fine { clang } else { .Unknown }
+            s.setup.apple_clang = apple
+        }
+        .Msvc => if fine { s.setup.msvc = if said.trim().is_empty() { .Missing } else { .Have("") } }
+    }
+    e.next_probe(mut s)
+    true
+}

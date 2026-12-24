@@ -1,0 +1,131 @@
+/// Draws the real window without a screen and clicks on it.
+namespace bank
+
+priv struct Desk { w: ui.Scene<Msg>, s: State, sh: ui.FakeShell }
+
+priv fn paint(s: State, mut v: ui.View<Msg>) { draw(ui.app.MAIN, s, mut v) }
+
+priv fn react(mut s: State, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move m, mut cmds)
+    cmds
+}
+
+priv fn Desk.open(move s: State) -> Desk {
+    let d = Desk { w: ui.Scene.open<Msg>(256, 1040.0, 720.0), s: move s, sh: ui.FakeShell {} }
+    d.w.prefer(.Instant)
+    d.look()
+    d
+}
+
+priv fn Desk.look(mut d: Desk) {
+    d.w.invalidate()
+    let _ = d.w.step_with(d.s, mut d.sh, ui.OutlineText {}, paint)
+}
+
+/// The thing at `path`, a list of keys from the root. `#2` is the third of a numbered run.
+priv fn find(path: str) -> ui.Id {
+    let id = ui.Id.root()
+    for key in path.split("/") {
+        id = if key.starts_with("#") { id.index((key.byte(1) - '0').to_u64()) } else { id.child(key) }
+    }
+    id
+}
+
+/// Clicks the middle of the thing at `path`. False if it isn't shown.
+priv fn Desk.click(mut d: Desk, path: str) -> bool {
+    d.look()
+    let id = find(path)
+    let .Some(ix) = d.w.slab.shown.find(id) else { return false }
+    let r = d.w.slab.shown.presented[ix]
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    d.w.input_with(mut d.s, .Move { x, y }, paint, react)
+    d.w.input_with(mut d.s, .Down { x, y }, paint, react)
+    d.w.input_with(mut d.s, .Up { x, y }, paint, react)
+    true
+}
+
+priv fn stocked() -> State {
+    let r = Repo { owner: "o", name: "r" }
+    State {
+        picked: .Some(0)
+        apps: [
+            App { repo: r.clone(), programs: [
+                Program { entry: "a.main", dir: "", window: true, built: true }
+                Program { entry: "b.main", dir: "" }
+            ] }
+            App { repo: Repo { owner: "p", name: "q" } }
+        ]
+    }
+}
+
+test "the buttons do what they say" {
+    let d = Desk.open(stocked())
+    let page = "root/page/both/one/page"
+    let r = Repo { owner: "o", name: "r" }
+    assert d.click("$page/p0/top/open/b")
+    assert d.s.queue == [Task.Open { repo: r.clone(), entry: "a.main" }]
+    assert d.click("$page/p1/top/build/b")
+    assert d.s.queue.len() == 2 && d.s.queue[1] == Task.Build { repo: r.clone(), entry: "b.main" }
+    // A build is waiting, so there's no second button to press.
+    assert !d.click("$page/p1/top/build/b")
+    d.s.queue = []
+    assert d.click("$page/more/rm")
+    assert d.s.queue.is_empty() && d.s.ask_remove
+    assert d.click("$page/more/yes")
+    assert d.s.queue == [Task.Remove(r.clone())]
+}
+
+test "tabs and the shelf switch what's shown" {
+    let d = Desk.open(stocked())
+    assert d.click("root/page/both/list/#1/b")
+    assert d.s.picked == .Some(1)
+    assert d.click("root/page/tabs/tools/b")
+    assert d.s.tab == .Tools
+    assert d.click("root/page/tabs/discover/b")
+    assert d.s.tab == .Discover
+    d.s.shelf = .Ready
+    d.s.found = [Found { full_name: "x/y", stargazers_count: 1 }]
+    d.s.queue = []
+    assert d.click("root/page/both/found/#0/add/a")
+    assert d.s.queue == [Task.Fetch(Repo { owner: "x", name: "y" })]
+}
+
+test "add next to the field takes what's typed" {
+    let d = Desk.open(State { link: "github.com/x/y" })
+    assert d.click("root/page/ask/go")
+    assert d.s.queue == [Task.Fetch(Repo { owner: "x", name: "y" })]
+    assert d.s.link == ""
+}
+
+test "typing a link and pressing return adds it, and command-2 turns the page" {
+    let d = Desk.open(State {})
+    d.w.input_with(mut d.s, .Focus { id: find("root/page/ask/slot/in") }, paint, react)
+    d.w.input_with(mut d.s, .Commit { text: "x/y" }, paint, react)
+    assert d.s.link == "x/y"
+    d.w.input_with(mut d.s, .Key { key: .Enter }, paint, react)
+    assert d.s.queue == [Task.Fetch(Repo { owner: "x", name: "y" })]
+    d.w.input_with(mut d.s, .Key { key: .Char { ch: '2' }, mods: ui.Mods { cmd: true } }, paint, react)
+    assert d.s.tab == .Discover
+}
+
+test "the setup panel says what's missing, and goes away and comes back" {
+    let d = Desk.open(State { setup: Setup { os: .Windows, blood: .Have("0.0.19"), latest: "0.0.22", clang: .Missing } })
+    let panel = "root/page/setup"
+    assert d.click("$panel/#0/get")
+    assert d.s.queue.len() == 1 && (d.s.queue[0] is .Page(p) && p.contains("windows-bootstrap"))
+    assert d.click("$panel/#1/t/run/copy")
+    assert d.s.copy == .Some("winget install LLVM.LLVM")
+    d.s.queue = []
+    assert d.click("$panel/top/again")
+    assert d.s.queue == [Task.Check] && d.s.checking
+    assert d.click("$panel/top/later")
+    assert !d.s.show_setup && !d.click("$panel/top/later")
+    assert d.click("root/page/tabs/tools/b")
+    assert d.click("root/page/mast/side/line/setup")
+    assert d.s.show_setup && d.s.tab == .Library
+    // Installed since, so there's nothing left to say.
+    d.s.setup.clang = .Have("21")
+    d.s.setup.blood = .Have("0.0.22")
+    assert !d.click("$panel/top/later")
+    assert !d.click("root/page/mast/side/line/setup")
+}

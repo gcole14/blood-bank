@@ -1,0 +1,208 @@
+/// Every picture in Blood Bank, computed when it starts: the mark, the halftone bag and the rings.
+namespace bank
+
+@derive(Copy, Eq, Show)
+pub struct Art {
+    mark: ui.ImageId = ui.ImageId.none()
+    big: ui.ImageId = ui.ImageId.none()
+    rings: ui.ImageId = ui.ImageId.none()
+}
+
+/// Straight-alpha RGBA, four bytes a pixel.
+pub struct Picture { w: u64, h: u64, px: Vec<u8> }
+
+pub fn Art.load(mut w: ui.Window) -> Art needs { ui.WindowHost } {
+    let mark = bag_mark(156)
+    let big = halftone_bag(BIG_W * 2, BIG_H * 2)
+    let rings = ring_wash(300, 220)
+    Art {
+        mark: w.upload_image(mark.px.view_of(), mark.w, mark.h)
+        big: w.upload_image(big.px.view_of(), big.w, big.h)
+        rings: w.upload_image(rings.px.view_of(), rings.w, rings.h)
+    }
+}
+
+pub const BIG_W: u64 = 280
+pub const BIG_H: u64 = 340
+
+pub fn Picture.blank(w: u64, h: u64) -> Picture {
+    let px = Vec.with_capacity<u8>(w * h * 4)
+    for _ in 0..w * h * 4 { px.push(0) }
+    Picture { w, h, px }
+}
+
+priv fn Picture.dot(mut p: Picture, x: u64, y: u64, rgb: u32, alpha: f32) {
+    if x >= p.w || y >= p.h { return }
+    let at = (y * p.w + x) * 4
+    p.px[at] = ((rgb >> 16) & 0xff).to_u8()
+    p.px[at + 1] = ((rgb >> 8) & 0xff).to_u8()
+    p.px[at + 2] = (rgb & 0xff).to_u8()
+    p.px[at + 3] = (ui.clamp01(alpha) * 255.0).to_u8()
+}
+
+/// The same number in 0..1 for the same input, so the ink never crawls between frames.
+pub fn noise(i: u64, salt: u64) -> f32 {
+    let h = (i.wrapping_add(1).wrapping_mul(2_654_435_761)) ^ (salt.wrapping_add(7).wrapping_mul(40_503))
+    let m = (h ^ (h >> 15)).wrapping_mul(2_246_822_519)
+    ((m ^ (m >> 13)) % 1000).to_f32() / 1000.0
+}
+
+/// How far inside a box with round corners a point is. Below zero is outside.
+priv fn in_box(x: f32, y: f32, half_w: f32, half_h: f32, r: f32) -> f32 {
+    let dx = std.f32.abs(x) - half_w + r
+    let dy = std.f32.abs(y) - half_h + r
+    let ox = if dx > 0.0 { dx } else { 0.0 }
+    let oy = if dy > 0.0 { dy } else { 0.0 }
+    let most = if dx > dy { dx } else { dy }
+    r - std.f32.sqrt(ox * ox + oy * oy) - if most < 0.0 { most } else { 0.0 }
+}
+
+priv const DROP_R: f32 = 0.27
+priv const DROP_TALL: f32 = 0.56
+
+/// How far inside a drop a point is: a ball at 0,0 that runs up to a tip.
+priv fn in_drop(x: f32, y: f32) -> f32 {
+    let px = std.f32.abs(x)
+    let b = DROP_R / DROP_TALL
+    let a = std.f32.sqrt(1.0 - b * b)
+    let k = a * y - b * px
+    if k < 0.0 { return DROP_R - std.f32.sqrt(px * px + y * y) }
+    if k > a * DROP_TALL { return 0.0 - std.f32.sqrt(px * px + (y - DROP_TALL) * (y - DROP_TALL)) }
+    DROP_R - a * px - b * y
+}
+
+priv fn least(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+priv fn most(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// How far inside the blood bag a point is: a pouch with a slot to hang it by, a tube out of
+/// the bottom and a drop cut out of the middle. It fills -1..1 from top to bottom, with y pointing up.
+priv fn bag_at(x: f32, y: f32) -> f32 {
+    let pouch = in_box(x, y - 0.19, 0.70, 0.79, if y > 0.19 { 0.20 } else { 0.42 })
+    let collar = in_box(x, y + 0.62, 0.19, 0.16, 0.03)
+    let tube = in_box(x, y + 0.80, 0.085, 0.20, 0.02)
+    let slot = in_box(x, y - 0.79, 0.20, 0.055, 0.055)
+    least(most(pouch, most(collar, tube)), least(0.0 - slot, 0.0 - in_drop(x, y + 0.02)))
+}
+
+/// A flat red blood bag with the torn edge of the wordmark on blood-lang.org.
+pub fn bag_mark(size: u64) -> Picture {
+    let p = Picture.blank(size, size)
+    let half = size.to_f32() / 2.0
+    let bit = size / 26
+    for y in 0..size {
+        // Every few rows the ink stops a little early or runs a little long.
+        let left = (noise(y / bit, 1) - 0.5) * 0.05
+        let right = (noise(y / bit, 2) - 0.5) * 0.05
+        for x in 0..size {
+            let pull = if x.to_f32() < half { left } else { right }
+            let lift = (noise(x / bit, 3) - 0.5) * 0.04
+            let hits: f32 = 0.0
+            for sub in 0..9u64 {
+                let sx = x.to_f32() + ((sub % 3).to_f32() + 0.5) / 3.0
+                let sy = y.to_f32() + ((sub / 3).to_f32() + 0.5) / 3.0
+                let fx = (sx - half) / half * 1.03 * (1.0 + pull)
+                let fy = (half - sy) / half * 1.03 * (1.0 + lift)
+                if bag_at(fx, fy) > 0.0 { hits += 1.0 }
+            }
+            if hits > 0.0 { p.dot(x, y, 0xdc1f3a, hits / 9.0) }
+        }
+    }
+    p
+}
+
+/// A full bag lit from the upper left, printed as a staggered screen of square dots.
+pub fn halftone_bag(w: u64, h: u64) -> Picture {
+    let p = Picture.blank(w, h)
+    let pitch: u64 = 7
+    let cx = w.to_f32() / 2.0
+    let cy = h.to_f32() / 2.0
+    let unit = cy / 1.04
+    for row in 0..h / pitch {
+        let shift = if row % 2 == 0 { 0 } else { pitch / 2 }
+        for col in 0..w / pitch {
+            let gx = col * pitch + shift + pitch / 2
+            let gy = row * pitch + pitch / 2
+            let x = (gx.to_f32() - cx) / unit
+            let y = (cy - gy.to_f32()) / unit
+            if bag_at(x, y) > 0.0 {
+                let (tone, glint) = shade(x, y)
+                let jitter = (noise(row * 131 + col, 9) - 0.5) * 0.10
+                let lit = tone + jitter
+                let rgb: u32 = if glint > 0.72 { 0xffe3e0 }
+                    else if glint > 0.36 { 0xff8f9b }
+                    else if lit > 0.62 { 0xf0364e }
+                    else if lit > 0.30 { 0xdc1f3a }
+                    else { 0xa31429 }
+                let side = (pitch.to_f32() * 0.94 * std.f32.sqrt(ui.clamp01(lit + 0.10)) + 0.5).to_u64()
+                let from_x = gx - side / 2
+                let from_y = gy - side / 2
+                for dy in 0..side {
+                    for dx in 0..side { p.dot(from_x + dx, from_y + dy, rgb, 1.0) }
+                }
+            }
+        }
+    }
+    p
+}
+
+/// The bag filled up: it rises from every edge and is nearly flat in the middle.
+priv fn height(x: f32, y: f32) -> f32 {
+    let deep: f32 = 0.26
+    let t = 1.0 - ui.clamp01(bag_at(x, y) / deep)
+    0.24 * std.f32.sqrt(1.0 - t * t) + 0.22 * (1.0 - x * x) + 0.12 * (1.0 - y * y)
+}
+
+/// How much light falls on the bag at a point, and how much of it is the wet highlight.
+priv fn shade(x: f32, y: f32) -> (f32, f32) {
+    let e: f32 = 0.03
+    let gx = (height(x - e, y) - height(x + e, y)) / (2.0 * e)
+    let gy = (height(x, y - e) - height(x, y + e)) / (2.0 * e)
+    let inv = 1.0 / std.f32.sqrt(gx * gx + gy * gy + 1.0)
+    let (nx, ny, nz) = (gx * inv, gy * inv, inv)
+    let d = ui.clamp01((0.0 - 0.50 * nx + 0.58 * ny + 0.60 * nz + 0.10) / 1.10)
+    let hot = ui.clamp01(0.0 - 0.36 * nx + 0.44 * ny + 0.82 * nz)
+    let h4 = hot * hot * hot * hot
+    let h16 = h4 * h4 * h4 * h4
+    (0.10 + 0.90 * d, h16 * h16)
+}
+
+/// The faint ripples behind the page. They fade out before the picture ends.
+pub fn ring_wash(w: u64, h: u64) -> Picture {
+    let p = Picture.blank(w, h)
+    let cx = w.to_f32() * 0.60
+    let reach = w.to_f32() * 0.60
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x.to_f32() - cx
+            let dy = y.to_f32() + 30.0
+            let r = std.f32.sqrt(dx * dx + dy * dy)
+            let wave = 0.5 + 0.5 * std.f32.sin(r / 9.0)
+            // Nearly the ground's own gray, so it's felt more than seen.
+            p.dot(x, y, 0x131212, wave * ui.clamp01(1.25 - 1.25 * r / reach))
+        }
+    }
+    p
+}
+
+/// The app's icon: the mark on a near-black tile, on Apple's 1024 grid.
+pub fn app_icon() -> Picture {
+    let p = Picture.blank(1024, 1024)
+    let half: f32 = 412.0
+    for y in 100..924u64 {
+        for x in 100..924u64 {
+            let fx = std.f32.abs((x.to_f32() + 0.5 - 512.0) / half)
+            let fy = std.f32.abs((y.to_f32() + 0.5 - 512.0) / half)
+            // A squircle: |x|^5 + |y|^5 = 1.
+            let d = 1.0 - fx * fx * fx * fx * fx - fy * fy * fy * fy * fy
+            if d > 0.0 { p.dot(x, y, 0x0e0d0d, d * 80.0) }
+        }
+    }
+    let mark = bag_mark(640)
+    for y in 0..mark.h {
+        for x in 0..mark.w {
+            let at = (y * mark.w + x) * 4
+            if mark.px[at + 3] > 127 { p.dot(x + 192, y + 192, 0xdc1f3a, 1.0) }
+        }
+    }
+    p
+}

@@ -1,0 +1,99 @@
+/// Links to GitHub repositories. Everything Blood Bank puts in a path or hands to `git` comes
+/// through `Repo.parse`, so a link can't smuggle in a flag, a path or another host.
+namespace bank
+
+@derive(Eq, Show)
+pub struct Repo { owner: str, name: str }
+
+@derive(Eq, Show, Copy)
+pub enum BadLink { Empty, NotGitHub, NoRepo, BadName }
+
+pub fn BadLink.message(e: BadLink) -> str {
+    match e {
+        .Empty => "paste a link first."
+        .NotGitHub => "that isn't a github link."
+        .NoRepo => "that link has no repository in it. it should end in owner/name."
+        .BadName => "github doesn't allow a name like that. check the link."
+    }
+}
+
+priv fn word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn owner_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 39 || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !word_byte(b) && b != '-' { return false }
+    }
+    true
+}
+
+priv fn name_ok(s: str) -> bool {
+    // A leading dot covers ".", ".." and hidden folders.
+    if s.is_empty() || s.len() > 100 || s.starts_with(".") || s.starts_with("-") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !word_byte(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn cut_prefix(s: str, p: str) -> Option<str> {
+    if s.starts_with(p) { .Some(s[p.len()..s.len()].clone()) } else { .None }
+}
+
+/// Reads `owner/name`, a page on github.com, or a clone URL.
+pub fn Repo.parse(link: str) -> Repo fails { BadLink } {
+    let s = link.trim().clone()
+    if s.is_empty() { fail .Empty }
+    let bare = true
+    for p in ["https://", "http://", "ssh://git@", "git@", "github:"] {
+        if cut_prefix(s, p) is .Some(rest) {
+            s = rest
+            bare = p == "github:"
+            break
+        }
+    }
+    if cut_prefix(s, "www.") is .Some(rest) { s = rest }
+    let hosted = for p in ["github.com/", "github.com:"] {
+        if cut_prefix(s, p) is .Some(rest) {
+            s = rest
+            break true
+        }
+    } else { false }
+    if !hosted && !bare { fail .NotGitHub }
+    // Drop a query or fragment, then anything after owner/name (`/tree/main`, `/issues`).
+    for mark in ["?", "#"] {
+        if s.contains(mark) {
+            let at = s.find(mark) ?? s.len()
+            s = s[0..at].clone()
+        }
+    }
+    let parts = s.split("/")
+    if parts.len() < 2 || parts[1].is_empty() { fail .NoRepo }
+    if !hosted && parts.len() > 2 && !parts[2].is_empty() { fail .NotGitHub }
+    let name = parts[1].clone()
+    if name.ends_with(".git") { name = name[0..name.len() - 4].clone() }
+    if !owner_ok(parts[0]) || !name_ok(name) { fail .BadName }
+    Repo { owner: parts[0].clone(), name }
+}
+
+pub fn Repo.slug(r: Repo) -> str { "${r.owner}/${r.name}" }
+
+pub fn Repo.page(r: Repo) -> str { "https://github.com/${r.owner}/${r.name}" }
+
+/// GitHub ignores case in names, and so does the Mac's file system.
+pub fn Repo.same(a: Repo, b: Repo) -> bool {
+    lower(a.owner) == lower(b.owner) && lower(a.name) == lower(b.name)
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}

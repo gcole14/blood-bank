@@ -1,0 +1,157 @@
+/// The look of blood-lang.org: near-black ground, one red, monospaced type and torn ink.
+namespace bank
+
+pub const TEXT: u8 = ui.FACE_USER
+pub const BOLD: u8 = ui.FACE_USER + 1
+pub const COND: u8 = ui.FACE_USER + 2
+pub const ANTON: u8 = ui.FACE_USER + 3
+
+pub const GROUND: u32 = 0x0a0a0a
+pub const PANEL: u32 = 0x151311
+pub const LINE: u32 = 0x2a2828
+pub const RED: u32 = 0xdc1f3a
+pub const HOT: u32 = 0xff4258
+pub const WHITE: u32 = 0xf2f2f2
+pub const INK: u32 = 0xe4e4e4
+pub const SOFT: u32 = 0xa2a2a2
+pub const DIM: u32 = 0x8a8a8a
+pub const FAINT: u32 = 0x686868
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// The fonts, from the app bundle or, in a checkout, from `assets`.
+pub fn fonts(dir: str) -> ui.app.FontSet {
+    ui.app.FontSet { items: [
+        ui.app.FontSpec { face: TEXT, spec: "$dir/OpenMonoKinky-Regular.ttf" }
+        ui.app.FontSpec { face: BOLD, spec: "$dir/OpenMono-Bold.ttf" }
+        ui.app.FontSpec { face: COND, spec: "$dir/OpenMonoCond-Medium.ttf" }
+        ui.app.FontSpec { face: ANTON, spec: "$dir/Anton-Regular.ttf" }
+    ] }
+}
+
+pub fn write(mut v: ui.View<Msg>, key: str, words: str, size: f32, face: u8, ink: u32) {
+    v.text(key, words, v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(ink)), transition: .Snap }))
+}
+
+/// Text that wraps at the width of its box.
+pub fn para(mut v: ui.View<Msg>, key: str, words: str, ink: u32) {
+    v.text_box(key, words, .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(14.0, TEXT), color: .Some(rgb(ink)), transition: .Snap }))
+}
+
+pub fn heading(mut v: ui.View<Msg>, key: str, words: str) {
+    write(mut v, key, std.text.upper(words), 19.0, COND, WHITE)
+}
+
+pub fn gap(mut v: ui.View<Msg>, key: str, h: f32) { v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(h) }) }
+
+priv fn salt(words: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..words.len() { n = n * 31 % 100_003 + words.byte(i).to_u64() }
+    n
+}
+
+/// A line of ink with a torn lower edge, about three points thick.
+pub fn torn_line(mut v: ui.View<Msg>, key: str, w: f32, ink: u32) {
+    v.canvas_static(key, ui.Size { w, h: 5.0 }) { mut c =>
+        let step: f32 = 5.0
+        let n = (w / step + 0.5).to_u64()
+        let step = w / n.to_f32()
+        for i in 0..n {
+            let x = i.to_f32() * step
+            let thick = 2.0 + noise(i, n) * 1.6
+            let y = 0.4 + noise(i / 2, n + 3) * 1.0 + thick / 2.0
+            c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + step + 0.4, y), ui.canvas.StrokeStyle { width: thick, ink: rgb(ink) })
+        }
+    }
+}
+
+/// A block of ink with torn edges.
+priv fn torn_block(mut v: ui.View<Msg>, key: str, w: f32, h: f32, seed: u64, ink: u32) {
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        let st = ui.canvas.StrokeStyle { width: h - 4.0, ink: rgb(ink) }
+        c.line(ui.canvas.Pt.new(1.0, h / 2.0), ui.canvas.Pt.new(w - 1.0, h / 2.0), st)
+        let step: f32 = 6.0
+        let n = (w / step).to_u64()
+        for i in 0..n {
+            let x = i.to_f32() * step + (w - n.to_f32() * step) / 2.0
+            for side in 0..2u64 {
+                let t = 0.6 + noise(i, seed + side * 17) * 1.9
+                let y = if side == 0 { 2.5 - t / 2.0 } else { h - 2.5 + t / 2.0 }
+                c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + step + 0.3, y), ui.canvas.StrokeStyle { width: t, ink: rgb(ink) })
+            }
+        }
+    }
+}
+
+priv fn stamp_width(words: str, size: f32, pad: f32) -> f32 { words.len().to_f32() * size * 0.6 + pad * 2.0 }
+
+priv fn stamp_ink(mut v: ui.View<Msg>, words: str, w: f32, h: f32, size: f32, ink: u32, on: u32) {
+    torn_block(mut v, "ink", w, h, salt(words), ink)
+    v.row("words", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+        write(mut v, "t", words, size, BOLD, on)
+    }
+}
+
+/// The red labels of blood-lang.org's first paragraph.
+pub fn stamp(mut v: ui.View<Msg>, key: str, words: str, ink: u32) {
+    let up = std.text.upper(words)
+    let w = stamp_width(up, 13.0, 6.0)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(21.0) }) { mut v => stamp_ink(mut v, up, w, 21.0, 13.0, ink, GROUND) }
+}
+
+/// Takes small bites out of the top and bottom of whatever is under it.
+pub fn bites(mut v: ui.View<Msg>, key: str, w: f32, h: f32, top: f32, bottom: f32) {
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        let step: f32 = 4.0
+        for i in 0..(w / step).to_u64() {
+            let x = i.to_f32() * step
+            // Each bite starts well outside: systems disagree by a point about where letters sit.
+            let up = 3.0 + noise(i, 21) * 1.8
+            let down = 3.0 + noise(i, 22) * 1.8
+            let high = top - 3.0 + up / 2.0
+            let low = bottom + 3.0 - down / 2.0
+            c.line(ui.canvas.Pt.new(x, high), ui.canvas.Pt.new(x + step, high), ui.canvas.StrokeStyle { width: up, ink: rgb(GROUND) })
+            c.line(ui.canvas.Pt.new(x, low), ui.canvas.Pt.new(x + step, low), ui.canvas.StrokeStyle { width: down, ink: rgb(GROUND) })
+        }
+    }
+}
+
+/// The one thing to press: a bigger stamp.
+pub fn stamp_button(mut v: ui.View<Msg>, key: str, words: str, move msg: Msg) {
+    let up = std.text.upper(words)
+    let w = stamp_width(up, 15.0, 16.0)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(34.0) }) { mut v =>
+        let near = v.is_hovered(v.scope_id().child("b"))
+        let clear = ui.Color.clear()
+        v.button_box("b", words, .Fill, .Fill, v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), color: .Some(clear) }), move msg)
+        v.stack("face", ui.Box.fill()) { mut v =>
+            v.decorative()
+            stamp_ink(mut v, up, w, 34.0, 15.0, if near { HOT } else { RED }, GROUND)
+        }
+    }
+}
+
+/// Words you can press.
+pub fn link(mut v: ui.View<Msg>, key: str, words: str, ink: u32, move msg: Msg) {
+    let clear = ui.Color.clear()
+    v.button_box(key, words, .Hug, .Fixed(24.0), v.style(ui.Style {
+        font: ui.Font.sized(14.0, TEXT), color: .Some(rgb(ink)), hover_color: .Some(rgb(if ink == RED { HOT } else { WHITE }))
+        bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), pad: ui.Insets.all(0.0)
+    }), move msg)
+}
+
+/// The slanted lines of the site's charts. `done` of the width is inked red.
+pub fn hatch(mut v: ui.View<Msg>, key: str, w: f32, h: f32, from: f32, to: f32) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.canvas_static("c", ui.Size { w, h }) { mut c =>
+            let step = if w > 1000.0 { w / 200.0 } else { 5.0 }
+            let n = (w / step).to_u64() + 1
+            for i in 0..n {
+                let x = i.to_f32() * step
+                let red = x >= from && x < to
+                let st = ui.canvas.StrokeStyle { width: if red { 3.6 } else { 1.0 }, ink: rgb(if red { RED } else { 0x333131 }) }
+                c.line(ui.canvas.Pt.new(x - h * 0.4, h), ui.canvas.Pt.new(x + h * 0.4, 0.0), st)
+            }
+        }
+    }
+}

@@ -1,0 +1,452 @@
+/// The window: a wordmark, three tabs, and under them a rail on the left and its subject on the right.
+namespace bank
+
+priv const MARGIN: f32 = 44.0
+priv const RAIL: f32 = 264.0
+priv const GUTTER: f32 = 48.0
+
+pub fn draw(_win: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    let page = v.vp()
+    let wide = page.w - MARGIN * 2.0
+    v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .Show(.Library))
+    v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .Show(.Discover))
+    v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, .Show(.Tools))
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(GROUND)) }) }) { mut v =>
+        v.row("back", ui.Box { justify: .End }) { mut v =>
+            v.decorative()
+            v.image("rings", ui.Size { w: 900.0, h: 660.0 }, s.art.rings)
+        }
+        v.col("page", ui.Box { h: .Fill, pad: ui.Insets { left: MARGIN, right: MARGIN, top: 30.0, bottom: 0.0 } }) { mut v =>
+            masthead(mut v, s)
+            gap(mut v, "g1", 24.0)
+            tabs(mut v, s)
+            gap(mut v, "g2", 22.0)
+            match s.tab {
+                .Library => library(mut v, s, wide)
+                .Discover => discover(mut v, s, wide)
+                .Tools => tools(mut v, wide)
+            }
+            footer(mut v, s, wide)
+        }
+    }
+}
+
+/// A heartbeat, as a size: two quick swells and a rest.
+priv fn swell(beat: u64) -> f32 {
+    match beat % 10 { 0 => 1.10, 1 => 1.02, 2 => 1.07, _ => 1.0 }
+}
+
+priv fn masthead(mut v: ui.View<Msg>, s: State) {
+    v.row("mast", ui.Box { h: .Fixed(56.0), gap: 8.0, align: .Center }) { mut v =>
+        let side = 46.0 * if s.busy() { swell(s.beat) } else { 1.0 }
+        v.col("mark", ui.Box { w: .Fixed(50.0), h: .Fixed(50.0), align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.image("m", ui.Size { w: side, h: side }, s.art.mark)
+        }
+        v.stack("name", ui.Box { w: .Hug, h: .Fixed(56.0) }) { mut v =>
+            write(mut v, "t", "BLOOD BANK", 50.0, ANTON, RED)
+            bites(mut v, "bites", v.measure_text("BLOOD BANK", ui.Font.sized(50.0, ANTON)), 56.0, 6.6, 49.4)
+        }
+        v.space()
+        v.col("side", ui.Box { w: .Hug, h: .Fill }) { mut v =>
+            v.row("line", ui.Box { w: .Hug, gap: 9.0, align: .Center, h: .Fixed(24.0) }) { mut v =>
+                let fixes = s.setup.fixes()
+                if !fixes.is_empty() && !(s.show_setup && s.tab == .Library) {
+                    link(mut v, "setup", if fixes[0].needed || fixes.len() > 1 { "finish setting up" } else { "blood has an update" }, RED, .ShowSetup(true))
+                    gap(mut v, "g", 1.0)
+                }
+                write(mut v, "n", "apps", 14.0, TEXT, DIM)
+                write(mut v, "c", "[${s.apps.len()}]", 14.0, TEXT, SOFT)
+            }
+        }
+    }
+}
+
+priv fn tabs(mut v: ui.View<Msg>, s: State) {
+    v.row("tabs", ui.Box { gap: 20.0, h: .Fixed(30.0) }) { mut v =>
+        tab(mut v, "library", .Library, s.tab)
+        tab(mut v, "discover", .Discover, s.tab)
+        tab(mut v, "tools", .Tools, s.tab)
+    }
+}
+
+priv fn tab(mut v: ui.View<Msg>, words: str, t: Tab, now: Tab) {
+    let up = std.text.upper(words)
+    let w = up.len().to_f32() * 14.0 * 0.6
+    v.stack(words, ui.Box { w: .Fixed(w), h: .Fixed(30.0) }) { mut v =>
+        let clear = ui.Color.clear()
+        v.col("under", ui.Box { h: .Fill, justify: .End }) { mut v =>
+            v.decorative()
+            if t == now {
+                torn_line(mut v, "torn", w, RED)
+            } else {
+                v.rect("thin", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(0x4a4848)) }) })
+                gap(mut v, "lift", 3.0)
+            }
+        }
+        v.button_box("b", up, .Fill, .Fixed(24.0), v.style(ui.Style {
+            font: ui.Font.sized(14.0, TEXT), color: .Some(rgb(if t == now { WHITE } else { DIM })), hover_color: .Some(rgb(WHITE))
+            bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), pad: ui.Insets.all(0.0)
+        }), .Show(t))
+        v.describe(if t == now { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+    }
+}
+
+/// A warm panel holding one line to type in, and what to do with it.
+priv fn asking(mut v: ui.View<Msg>, key: str, hint: str, value: str, act: str, move go: Msg, edit: |move str| -> Msg) {
+    let enter = go.clone()
+    v.row(key, ui.Box { h: .Fixed(52.0), gap: 16.0, align: .Center, pad: ui.Insets { left: 20.0, right: 20.0 }, style: v.style(ui.Style { bg: .Some(rgb(PANEL)) }) }) { mut v =>
+        v.stack("slot", ui.Box { h: .Fixed(28.0) }) { mut v =>
+            let clear = ui.Color.clear()
+            // An empty field shows its label.
+            v.field("in", hint, value, ui.FieldSpec { w: .Fill, h: .Fixed(28.0), style: v.style(ui.Style {
+                font: ui.Font.sized(15.0, TEXT), color: .Some(rgb(if value.is_empty() { FAINT } else { WHITE })), caret_ink: .Some(rgb(HOT))
+                bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), border: .Some(clear), pad: ui.Insets.all(0.0)
+            }) }, edit)
+            v.on_key(.Enter, ui.Mods {}, enter.clone())
+        }
+        link(mut v, "go", act, SOFT, go.clone())
+    }
+}
+
+// Library.
+
+priv fn library(mut v: ui.View<Msg>, s: State, wide: f32) {
+    asking(mut v, "ask", "github.com/owner/repo", s.link, "add", .Add, { move text => .Link(move text) })
+    if !s.link_error.is_empty() {
+        gap(mut v, "ge", 10.0)
+        write(mut v, "bad", s.link_error, 14.0, TEXT, HOT)
+    }
+    if s.trouble is .Some(t) { trouble(mut v, t) }
+    if s.show_setup { setup(mut v, s) }
+    gap(mut v, "g", 26.0)
+    if s.apps.is_empty() {
+        nothing_yet(mut v, s)
+        return
+    }
+    v.row("both", ui.Box { h: .Fill, gap: GUTTER }) { mut v =>
+        v.scroll("list", ui.Box { w: .Fixed(RAIL), h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..s.apps.len() { shelf_row(mut v, s, i) }
+        }
+        v.scroll("one", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if s.picked is .Some(i) && i < s.apps.len() { app_page(mut v, s, i, wide - RAIL - GUTTER) }
+        }
+    }
+}
+
+/// What to install or update before anything can be built. Nothing when it's all there.
+priv fn setup(mut v: ui.View<Msg>, s: State) {
+    let fixes = s.setup.fixes()
+    if fixes.is_empty() { return }
+    let needed = false
+    for f in fixes { if f.needed { needed = true } }
+    gap(mut v, "gs", 10.0)
+    v.col("setup", ui.Box { gap: 14.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 16.0, bottom: 18.0 }, style: v.style(ui.Style { bg: .Some(rgb(PANEL)) }) }) { mut v =>
+        v.row("top", ui.Box { gap: 20.0, align: .Center, h: .Fixed(24.0) }) { mut v =>
+            heading(mut v, "h", if needed { "before you can build" } else { "blood has an update" })
+            v.space()
+            if s.checking {
+                write(mut v, "look", "looking…", 14.0, TEXT, DIM)
+            } else {
+                link(mut v, "again", "check again", SOFT, .Check)
+            }
+            link(mut v, "later", "not now", DIM, .ShowSetup(false))
+        }
+        for i in 0..fixes.len() { fix_row(mut v, fixes[i], i, s.copied) }
+    }
+}
+
+priv fn fix_row(mut v: ui.View<Msg>, f: Fix, i: u64, copied: str) {
+    v.row_ix(i, ui.Box { gap: 14.0 }) { mut v =>
+        // As far down as the words of the link at the end of the row.
+        let low = ui.Insets { top: 3.0 }
+        v.row("s", ui.Box { w: .Fixed(96.0), pad: low }) { mut v => stamp(mut v, "s", f.what, RED) }
+        v.col("t", ui.Box { gap: 4.0, pad: low }) { mut v =>
+            para(mut v, "why", f.why, SOFT)
+            if !f.command.is_empty() {
+                v.row("run", ui.Box { gap: 14.0, align: .Center, h: .Fixed(24.0) }) { mut v =>
+                    write(mut v, "c", f.command, 14.0, BOLD, INK)
+                    if copied == f.command {
+                        write(mut v, "done", "copied. paste it in a terminal.", 14.0, TEXT, DIM)
+                    } else {
+                        link(mut v, "copy", "copy", RED, .Copy(f.command.clone()))
+                    }
+                }
+            }
+        }
+        if !f.page.is_empty() { link(mut v, "get", f.get, RED, .Get(f.page.clone())) }
+    }
+}
+
+priv fn nothing_yet(mut v: ui.View<Msg>, s: State) {
+    // The setup panel leaves no room for the picture in a small window.
+    let crowded = s.show_setup && !s.setup.fixes().is_empty()
+    v.row("none", ui.Box { h: .Fill, gap: GUTTER, align: if crowded { .Start } else { .Center } }) { mut v =>
+        v.col("say", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+            heading(mut v, "h", "nothing here yet")
+            para(mut v, "p", "paste a link to a blood project on github. blood bank downloads it, shows you what it's allowed to touch, and builds it on this computer when you say so.", SOFT)
+            gap(mut v, "g", 4.0)
+            link(mut v, "look", "see what other people made →", RED, .Show(.Discover))
+        }
+        if !crowded {
+            v.image("bag", ui.Size { w: BIG_W.to_f32(), h: BIG_H.to_f32() }, s.art.big)
+            v.decorative()
+            gap(mut v, "edge", 1.0)
+        }
+    }
+}
+
+priv fn shelf_row(mut v: ui.View<Msg>, s: State, i: u64) {
+    let a = s.apps[i]
+    let on = s.picked == .Some(i)
+    let clear = ui.Color.clear()
+    v.stack_ix(i, ui.Box { h: .Fixed(48.0) }) { mut v =>
+        let near = v.is_hovered(v.scope_id().child("b"))
+        v.button_box("b", a.repo.slug(), .Fill, .Fill, v.style(ui.Style { bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), color: .Some(clear) }), .Pick(i))
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.row("face", ui.Box { h: .Fill, gap: 12.0, align: .Center }) { mut v =>
+            v.decorative()
+            v.rect("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(34.0), style: v.style(ui.Style { bg: .Some(if on { rgb(RED) } else { clear }), transition: .Snap }) })
+            v.col("names", ui.Box { gap: 1.0 }) { mut v =>
+                write(mut v, "n", clip(a.repo.name, 24), 15.0, BOLD, if on || near { WHITE } else { SOFT })
+                write(mut v, "o", clip(app_state(s, a), 28), 13.0, TEXT, FAINT)
+            }
+        }
+    }
+}
+
+priv fn app_state(s: State, a: App) -> str {
+    if s.work is .Some(w) && w.task.touches() is .Some(r) && r.same(a.repo) { return doing(w.task) }
+    if s.is_pending(a.repo) { return "waiting" }
+    for p in a.programs { if s.is_live(a.repo, p.entry) { return "open" } }
+    a.repo.owner.clone()
+}
+
+/// What a job is up to, in a word.
+priv fn doing(t: Task) -> str {
+    match t {
+        .Fetch(_) => "downloading"
+        .Update(_) => "updating"
+        .Build { .. } => "building"
+        _ => "working"
+    }
+}
+
+pub fn clip(words: str, most: u64) -> str {
+    if std.text.char_count(words) <= most { return words.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in words.chars() {
+        if n + 1 >= most { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    "$out…"
+}
+
+priv fn app_page(mut v: ui.View<Msg>, s: State, i: u64, wide: f32) {
+    let a = s.apps[i]
+    v.col("page", ui.Box { gap: 0.0, pad: ui.Insets { bottom: 28.0 } }) { mut v =>
+        v.row("title", ui.Box { gap: 18.0, align: .Center, h: .Fixed(28.0) }) { mut v =>
+            heading(mut v, "h", clip(a.repo.name, 34))
+            write(mut v, "by", "by ${a.repo.owner}", 14.0, TEXT, FAINT)
+            v.space()
+            link(mut v, "gh", "github ↗", RED, .Browse(i))
+        }
+        gap(mut v, "g1", 18.0)
+        if a.programs.is_empty() {
+            para(mut v, "lib", "there's nothing to open in this one. it's a library that other blood programs use.", SOFT)
+        }
+        for p in 0..a.programs.len() {
+            if p > 0 { v.rect("cut$p", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(0x1d1d1d)) }) }) }
+            program(mut v, s, i, p, wide)
+        }
+        gap(mut v, "g2", 16.0)
+        v.row("more", ui.Box { gap: 22.0, align: .Center, h: .Fixed(26.0) }) { mut v =>
+            if s.ask_remove {
+                write(mut v, "sure", "remove the source and everything built from it?", 14.0, TEXT, INK)
+                link(mut v, "yes", "remove", RED, .Remove(i))
+                link(mut v, "no", "keep it", SOFT, .Keep)
+            } else {
+                link(mut v, "show", "show files", SOFT, .Reveal(i))
+                if !s.is_pending(a.repo) {
+                    link(mut v, "up", "update", SOFT, .Update(i))
+                    link(mut v, "rm", "remove", SOFT, .AskRemove(i))
+                }
+            }
+        }
+    }
+}
+
+priv fn program(mut v: ui.View<Msg>, s: State, app: u64, ix: u64, wide: f32) {
+    let a = s.apps[app]
+    let p = a.programs[ix]
+    let live = s.is_live(a.repo, p.entry)
+    v.col("p$ix", ui.Box { pad: ui.Insets { top: 14.0, bottom: 20.0 }, gap: 14.0 }) { mut v =>
+        v.row("top", ui.Box { gap: 14.0, align: .Center, h: .Fixed(36.0) }) { mut v =>
+            v.col("what", ui.Box { gap: 1.0 }) { mut v =>
+                write(mut v, "e", clip(p.entry, 40), 15.0, BOLD, WHITE)
+                write(mut v, "k", if p.window { "opens a window" } else { "runs in the terminal" }, 13.0, TEXT, DIM)
+            }
+            v.space()
+            if s.is_pending(a.repo) {
+                // One job at a time, so the others' buttons come back when it's over.
+                if s.work is .Some(w) && w.task is .Build { repo, entry } && entry == p.entry && repo.same(a.repo) {
+                    write(mut v, "wait", "building", 14.0, TEXT, DIM)
+                }
+            } else if live {
+                write(mut v, "on", "open now", 14.0, TEXT, HOT)
+                stamp_button(mut v, "stop", "stop", .Stop { app, program: ix })
+            } else if p.built {
+                stamp_button(mut v, "open", "open", .Open { app, program: ix })
+            } else {
+                stamp_button(mut v, "build", "build", .Build { app, program: ix })
+            }
+        }
+        reach(mut v, p, wide)
+    }
+}
+
+/// What the program may touch, said before anything of it runs.
+priv fn reach(mut v: ui.View<Msg>, p: Program, _wide: f32) {
+    v.col("reach", ui.Box { gap: 8.0 }) { mut v =>
+        if !p.limited {
+            reach_row(mut v, "all", "no limits", "its package doesn't say what it touches, so it could touch anything you can")
+        }
+        let any = false
+        if p.limited {
+            for i in 0..CAPS.len() {
+                if p.reach.has(CAPS[i]) && Cap.meaning(CAPS[i]) is .Some((short, sentence)) {
+                    any = true
+                    reach_row(mut v, "c$i", short, sentence)
+                }
+            }
+            if !any && !p.native { para(mut v, "none", "it keeps to itself: no files, no network, no other programs.", SOFT) }
+        }
+        if p.native {
+            reach_row(mut v, "ffi", "c code", "includes c code, which blood can't hold to these limits")
+        }
+    }
+}
+
+priv fn reach_row(mut v: ui.View<Msg>, key: str, short: str, sentence: str) {
+    v.row(key, ui.Box { gap: 14.0 }) { mut v =>
+        v.row("s", ui.Box { w: .Fixed(96.0) }) { mut v => stamp(mut v, "s", short, RED) }
+        para(mut v, "t", sentence, SOFT)
+    }
+}
+
+/// What went wrong, above both columns: it may be about an app that isn't the one on show.
+priv fn trouble(mut v: ui.View<Msg>, t: Trouble) {
+    gap(mut v, "gt", 10.0)
+    v.col("trouble", ui.Box { gap: 6.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 14.0, bottom: 16.0 }, style: v.style(ui.Style { bg: .Some(rgb(PANEL)) }) }) { mut v =>
+        v.row("top", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            para(mut v, "what", t.what, HOT)
+            link(mut v, "ok", "dismiss", DIM, .Dismiss)
+        }
+        for i in 0..t.log.len() {
+            v.col_ix(i, ui.Box {}) { mut v =>
+                v.text_box("l", t.log[i], .Fill, .Hug, v.style(ui.Style { font: ui.Font.sized(13.0, TEXT), color: .Some(rgb(DIM)) }))
+            }
+        }
+    }
+}
+
+// Discover.
+
+priv fn discover(mut v: ui.View<Msg>, s: State, _wide: f32) {
+    asking(mut v, "ask", "search blood projects", s.words, "search", .Find, { move text => .Words(move text) })
+    if s.trouble is .Some(t) { trouble(mut v, t) }
+    gap(mut v, "g", 26.0)
+    v.row("both", ui.Box { h: .Fill, gap: GUTTER }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed(RAIL), gap: 12.0 }) { mut v =>
+            heading(mut v, "h", "made with blood")
+            para(mut v, "p", "projects on github tagged blood-lang, most starred first. anyone can use the tag, so look before you build.", SOFT)
+        }
+        v.scroll("found", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            match s.shelf {
+                .Unread | .Loading => {
+                    if s.found.is_empty() { write(mut v, "wait", "asking github…", 14.0, TEXT, DIM) }
+                }
+                .Failed(why) => {
+                    para(mut v, "why", why, HOT)
+                    link(mut v, "again", "try again", SOFT, .Find)
+                }
+                .Ready => {
+                    if s.found.is_empty() { para(mut v, "none", "nothing by that name.", SOFT) }
+                }
+            }
+            if !(s.shelf is .Failed(_)) {
+                for i in 0..s.found.len() { found_row(mut v, s, i) }
+            }
+        }
+    }
+}
+
+priv fn found_row(mut v: ui.View<Msg>, s: State, i: u64) {
+    let f = s.found[i]
+    let repo = (try Repo.parse(f.full_name)).ok()
+    let have = if repo is .Some(r) { s.app_at(r) is .Some(_) } else { false }
+    let coming = if repo is .Some(r) { s.is_pending(r) } else { false }
+    v.row_ix(i, ui.Box { gap: 20.0, pad: ui.Insets { bottom: 20.0 } }) { mut v =>
+        v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+            v.row("n", ui.Box { gap: 12.0, h: .Fixed(24.0), align: .Center }) { mut v =>
+                write(mut v, "n", clip(f.full_name, 44), 15.0, BOLD, WHITE)
+                if f.archived { write(mut v, "old", "archived", 13.0, TEXT, FAINT) }
+            }
+            if f.description is .Some(d) { para(mut v, "d", clip(d, 150), DIM) }
+        }
+        v.row("stars", ui.Box { w: .Fixed(64.0), h: .Fixed(24.0), align: .Center, justify: .End }) { mut v =>
+            write(mut v, "n", "${f.stargazers_count} ★", 14.0, TEXT, SOFT)
+        }
+        link(mut v, "see", "github ↗", RED, .BrowseFound(i))
+        v.row("add", ui.Box { w: .Fixed(64.0), justify: .End }) { mut v =>
+            if coming {
+                write(mut v, "c", "adding…", 14.0, TEXT, DIM)
+            } else if have {
+                link(mut v, "h", "added", DIM, .AddFound(i))
+            } else {
+                link(mut v, "a", "add", INK, .AddFound(i))
+            }
+        }
+    }
+}
+
+// Tools.
+
+priv fn tools(mut v: ui.View<Msg>, wide: f32) {
+    v.row("both", ui.Box { h: .Fill, gap: GUTTER, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed(RAIL), gap: 12.0 }) { mut v =>
+            heading(mut v, "h", "built in")
+            para(mut v, "p", "small tools that come with blood bank and run inside this window.", SOFT)
+        }
+        v.col("body", ui.Box { w: .Fill, gap: 16.0 }) { mut v =>
+            hatch(mut v, "bar", wide - RAIL - GUTTER, 16.0, 0.0, 0.0)
+            para(mut v, "p", "none yet. the first one goes here.", DIM)
+        }
+    }
+}
+
+// The strip at the bottom, while something is going on.
+
+priv fn footer(mut v: ui.View<Msg>, s: State, wide: f32) {
+    v.col("foot", ui.Box { h: .Fixed(if s.work is .Some(_) { 58.0 } else { 20.0 }), gap: 8.0, justify: .End, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
+        if s.work is .Some(w) {
+            let name = match w.task {
+                .Build { entry, .. } => entry.clone()
+                .Fetch(r) | .Update(r) => r.slug()
+                _ => ""
+            }
+            v.row("t", ui.Box { gap: 12.0 }) { mut v =>
+                write(mut v, "d", "${doing(w.task)} ${clip(name, 40)}", 13.0, BOLD, INK)
+                write(mut v, "l", clip(w.line, 70), 13.0, TEXT, FAINT)
+            }
+            // How far along it is can't be known, so the ink runs across instead of filling up.
+            let head = (s.beat * 20).to_f32()
+            let lap = wide + 240.0
+            let at = head - (head / lap).to_u64().to_f32() * lap
+            hatch(mut v, "bar", wide, 10.0, at - 240.0, at)
+        }
+    }
+}

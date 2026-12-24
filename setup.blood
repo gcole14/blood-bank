@@ -1,0 +1,161 @@
+/// What has to be on this computer before Blood can build anything, and what to say when it isn't.
+/// `Engine.check` finds out. Nothing is said about a part it couldn't find out about.
+namespace bank
+
+@derive(Eq, Show)
+pub enum Part {
+    Unknown
+    Missing
+    /// The version, or "" when it's there but doesn't give one.
+    Have(str)
+}
+
+pub struct Setup {
+    os: std.os.Os = std.os.target()
+    blood: Part = .Unknown
+    /// The newest release of Blood. "" until GitHub has said.
+    latest: str = ""
+    clang: Part = .Unknown
+    /// Apple numbers its Clang differently.
+    apple_clang: bool = false
+    /// Windows: Visual Studio's C++ libraries and linker.
+    msvc: Part = .Unknown
+    git: Part = .Unknown
+}
+
+/// Something to install or update.
+@derive(Eq, Show)
+pub struct Fix {
+    what: str
+    why: str
+    /// A line to run in a terminal, if there's one that does it.
+    command: str = ""
+    /// A page to get it from, and the words that lead there.
+    get: str = ""
+    page: str = ""
+    /// Builds fail until it's done.
+    needed: bool = true
+}
+
+/// A version as three numbers. `.None` for anything else.
+pub fn version_of(text: str) -> Option<(u64, u64, u64)> {
+    let nums: Vec<u64> = []
+    for piece in text.trim().split(".") {
+        if piece.is_empty() || piece.len() > 6 { return .None }
+        let n: u64 = 0
+        for i in 0..piece.len() {
+            let b = piece.byte(i)
+            if b < '0' || b > '9' { return .None }
+            n = n * 10 + (b - '0').to_u64()
+        }
+        nums.push(n)
+    }
+    if nums.len() != 3 { return .None }
+    .Some((nums[0], nums[1], nums[2]))
+}
+
+pub fn is_older(a: str, b: str) -> bool {
+    let .Some(x) = version_of(a) else { return false }
+    let .Some(y) = version_of(b) else { return false }
+    if x.0 != y.0 { return x.0 < y.0 }
+    if x.1 != y.1 { return x.1 < y.1 }
+    x.2 < y.2
+}
+
+/// The version in what `blood --version` prints: `blood 0.0.22 (#bf91a928, ..)`.
+pub fn read_blood(text: str) -> Part {
+    for line in text.lines() {
+        let words = line.trim().split(" ")
+        if words.len() > 1 && words[0] == "blood" && (version_of(words[1]) is .Some(_)) { return .Have(words[1].clone()) }
+    }
+    .Unknown
+}
+
+/// The version at the end of the address `releases/latest` sends you to, from the headers of the
+/// answer. "" when it isn't there.
+pub fn read_latest(headers: str) -> str {
+    for line in headers.lines() {
+        if !lower(line).starts_with("location:") { continue }
+        let words = line.trim().split("/releases/tag/v")
+        if words.len() == 2 && (version_of(words[1]) is .Some(_)) { return words[1].trim().clone() }
+    }
+    ""
+}
+
+/// The major version in what `clang --version` prints, and whether Apple made it.
+pub fn read_clang(text: str) -> (Part, bool) {
+    for line in text.lines() {
+        let halves = line.split("clang version ")
+        if halves.len() < 2 { continue }
+        let major = halves[1].split(".")[0].clone()
+        if major.is_empty() || major.len() > 4 { continue }
+        let digits = true
+        for i in 0..major.len() { if major.byte(i) < '0' || major.byte(i) > '9' { digits = false } }
+        if digits { return (.Have(major), halves[0].contains("Apple")) }
+    }
+    (.Have(""), false)
+}
+
+priv fn small_number(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { n = n * 10 + (text.byte(i) - '0').to_u64() }
+    n
+}
+
+/// What to do about Clang. Blood wants 16, and Apple's 17 is the first made from that.
+priv fn clang_fix(x: Setup, why: str) -> Fix {
+    let fix = Fix { what: "clang", why: why.clone() }
+    match x.os {
+        .Windows => {
+            fix.what = "llvm"
+            fix.command = "winget install LLVM.LLVM"
+            fix.get = "get llvm ↗"
+            fix.page = "https://github.com/llvm/llvm-project/releases/latest"
+        }
+        .MacOs => fix.command = "xcode-select --install"
+        _ => fix.why = "$why your package manager has it."
+    }
+    fix
+}
+
+/// Everything that's missing or out of date, the most basic first.
+pub fn Setup.fixes(x: Setup) -> Vec<Fix> {
+    let out: Vec<Fix> = []
+    let windows = x.os is .Windows
+    let guide = if windows { "https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md#install-it" } else { "https://github.com/anomalyco/blood#get-started" }
+    match x.blood {
+        .Missing => out.push(Fix { what: "blood", why: "blood isn't installed, and nothing can be built without it.", get: "get blood ↗", page: guide.clone() })
+        .Have(have) => if is_older(have, x.latest) {
+            let fix = Fix { what: "blood", why: "you have blood $have, and ${x.latest} is out.", needed: false }
+            // On Windows Blood can't update itself: its installer is run again.
+            if windows {
+                fix.get = "update blood ↗"
+                fix.page = guide.clone()
+            } else {
+                fix.command = "blood update"
+            }
+            out.push(move fix)
+        }
+        .Unknown => {}
+    }
+    match x.clang {
+        .Missing => out.push(clang_fix(x, "blood compiles with clang 16 or newer, and it isn't installed."))
+        .Have(major) => {
+            let least: u64 = if x.apple_clang { 17 } else { 16 }
+            if !major.is_empty() && small_number(major) < least {
+                out.push(clang_fix(x, "you have clang $major, and blood needs $least or newer."))
+            }
+        }
+        .Unknown => {}
+    }
+    if x.msvc is .Missing {
+        out.push(Fix {
+            what: "c++ tools", why: "blood links with visual studio's c++ tools, and they aren't installed. pick “desktop development with c++” in the installer."
+            get: "get them ↗", page: "https://visualstudio.microsoft.com/visual-cpp-build-tools/"
+        })
+    }
+    if x.git is .Missing {
+        out.push(Fix { what: "git", why: "projects are downloaded with git, and it isn't installed.", get: "get git ↗", page: "https://git-scm.com/downloads" })
+    }
+    out
+}

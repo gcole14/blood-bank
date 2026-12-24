@@ -1,0 +1,246 @@
+/// Runs the real engine against stand-ins for `git`, `blood` and `curl`.
+namespace bank
+
+priv const GIT: str = r#"#!/bin/sh
+case "$1" in
+clone)
+    for dest; do :; done
+    case "$*" in *o/missing.git*) echo "remote: Repository not found."; exit 128;; esac
+    mkdir -p "$dest"
+    case "$*" in *o/plain.git*) exit 0;; esac
+    printf 'pub const package: std.build.Package = std.build.Package { name: "app", entry: "app.main", caps: [.Fs] }' > "$dest/package.blood"
+    touch "$dest/package.lock" ;;
+fetch) touch fetched ;;
+reset) test -f fetched && test "$3" = FETCH_HEAD ;;
+esac
+"#
+
+priv const BLOOD: str = r#"#!/bin/sh
+if [ "$1" = --version ]; then echo "blood 0.0.19 (#abc, store vintage #def)"; exit 0; fi
+test -f package.blood || exit 9
+if [ "$1 $2" = "pkg fetch" ]; then touch fetched-packages; exit 0; fi
+if [ -f package.lock ] && [ ! -f fetched-packages ]; then echo "run blood pkg fetch"; exit 1; fi
+test -f no-clang && { echo "error: [lower] rejected emit: could not start clang; hint: check"; exit 1; }
+test -f broken && { echo "error: no good"; exit 1; }
+printf '#!/bin/sh\nexit 0\n' > "$4"
+chmod +x "$4"
+"#
+
+priv const CURL: str = r#"#!/bin/sh
+case "$*" in *"--head "*) printf 'HTTP/2 302\r\nlocation: https://github.com/anomalyco/blood/releases/tag/v0.0.22\r\n\r\n'; exit 0;; esac
+while [ "$1" != --output ]; do shift; done
+case "$3" in *busy*) exit 22;; esac
+printf '{"total_count":1,"items":[{"full_name":"o/r","description":null,"stargazers_count":3,"fork":false,"archived":false}]}' > "$2"
+"#
+
+priv fn at(root: str) -> Home { Home { root: "$root/blood bank", path: "$root/bin:/usr/bin:/bin", user: root.clone() } }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+    let _ = std.sys.run_argvs([["chmod", "+x", path.clone()]], 1)?
+}
+
+priv fn set_up(root: str) -> Home needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/bin")?
+    put("$root/bin/git", GIT)?
+    put("$root/bin/blood", BLOOD)?
+    put("$root/bin/curl", CURL)?
+    at(root)
+}
+
+/// Turns the engine until it has nothing left to do, for up to ten seconds.
+priv fn settle(mut e: Engine, mut s: State) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for _ in 0..1000 {
+        let _ = e.turn(mut s)
+        if !s.busy() && !s.checking && !(s.shelf is .Loading) { return }
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+priv fn linked(text: str) -> Repo { Repo.parse(text) ?? Repo { owner: "", name: "" } }
+
+// The stand-ins are shell scripts, so these run on Linux and macOS.
+
+test "download, build, update and remove" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("bank")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = set_up(td.path())?
+        let e = Engine.new(home.clone())
+        defer Engine.close(move e)
+        let s = State {}
+        let r = linked("o/r")
+
+        s.queue.push(.Fetch(r.clone()))
+        settle(mut e, mut s)
+        assert s.trouble == .None
+        assert s.apps.len() == 1
+        assert s.picked == .Some(0)
+        let p = s.apps[0].programs[0].clone()
+        assert p.entry == "app.main" && p.limited && !p.built
+        assert p.reach.has(.Fs) && !p.reach.has(.Net)
+
+        s.queue.push(.Build { repo: r.clone(), entry: "app.main" })
+        settle(mut e, mut s)
+        assert s.trouble == .None
+        assert s.apps[0].programs[0].built
+
+        s.queue.push(.Update(r.clone()))
+        settle(mut e, mut s)
+        assert s.trouble == .None
+        assert !s.apps[0].programs[0].built
+
+        s.queue.push(.Remove(r.clone()))
+        settle(mut e, mut s)
+        assert s.apps.is_empty()
+        assert !std.sys.Fs.exists(home.dir(r))?
+    }
+}
+
+test "what goes wrong is said, and leaves nothing half done" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("bank")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = set_up(td.path())?
+        let e = Engine.new(home.clone())
+        defer Engine.close(move e)
+        let s = State {}
+
+        s.queue.push(.Fetch(linked("o/missing")))
+        settle(mut e, mut s)
+        assert s.trouble == .Some(Trouble { what: "github has no public repository called o/missing.", log: [] })
+        assert !std.sys.Fs.exists(home.dir(linked("o/missing")))?
+
+        s.queue.push(.Fetch(linked("o/plain")))
+        settle(mut e, mut s)
+        assert s.trouble is .Some(t) && t.what.contains("no package.blood")
+        assert s.apps.is_empty()
+
+        s.trouble = .None
+        s.queue.push(.Fetch(linked("o/r")))
+        settle(mut e, mut s)
+        std.sys.write_text("${home.src(linked("o/r"))}/broken", "")?
+        s.queue.push(.Build { repo: linked("o/r"), entry: "app.main" })
+        settle(mut e, mut s)
+        assert s.trouble == .Some(Trouble { what: "app.main didn't build.", log: ["error: no good"] })
+        assert !s.apps[0].programs[0].built
+    }
+}
+
+test "a window program is live until it's stopped, and can't be removed while open" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("bank")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = set_up(td.path())?
+        let e = Engine.new(home.clone())
+        defer Engine.close(move e)
+        let s = State {}
+        let r = linked("o/r")
+        std.sys.Fs.make_dir_all(home.src(r))?
+        std.sys.Fs.make_dir_all("${home.dir(r)}/bin")?
+        std.sys.write_text("${home.src(r)}/package.blood", r#"pub const package: std.build.Package = std.build.Package { name: "w", entry: "w.main", deps: [std.build.Dep { name: "ui", source: .Blood }] }"#)?
+        put(home.binary(r, "w.main"), "#!/bin/sh\nexec sleep 30\n")?
+        e.refresh(mut s)
+        assert s.apps[0].programs[0].window
+
+        s.queue.push(.Open { repo: r.clone(), entry: "w.main" })
+        settle(mut e, mut s)
+        assert s.is_live(r, "w.main")
+
+        s.queue.push(.Remove(r.clone()))
+        settle(mut e, mut s)
+        assert s.apps.len() == 1
+        assert s.trouble is .Some(_)
+
+        s.queue.push(.Stop { repo: r.clone(), entry: "w.main" })
+        settle(mut e, mut s)
+        assert !s.is_live(r, "w.main")
+
+        // One that ends badly by itself says so.
+        s.trouble = .None
+        put(home.binary(r, "w.main"), "#!/bin/sh\necho ouch\nexit 3\n")?
+        s.queue.push(.Open { repo: r.clone(), entry: "w.main" })
+        for _ in 0..500 {
+            let _ = e.turn(mut s)
+            if s.trouble is .Some(_) { break }
+            std.time.sleep(std.time.millis(10))
+        }
+        assert s.live.is_empty()
+        assert s.trouble is .Some(t) && t.log == ["ouch"]
+    }
+}
+
+test "search reads what curl saved" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("bank")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = set_up(td.path())?
+        let e = Engine.new(move home)
+        defer Engine.close(move e)
+        let s = State {}
+        s.queue.push(.Search("x"))
+        settle(mut e, mut s)
+        assert s.shelf is .Ready
+        assert s.found.len() == 1 && s.found[0].full_name == "o/r"
+        s.queue.push(.Search("busy"))
+        settle(mut e, mut s)
+        assert s.shelf is .Failed(_)
+    }
+}
+
+test "the check finds an old blood and no clang, and notices when that's fixed" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("bank")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin = "${td.path()}/bin"
+        let home = set_up(td.path())?
+        // Without /usr/bin, so that this computer's own Clang isn't found. The stand-ins use none of it.
+        home.path = bin.clone()
+        home.os = .Linux
+        let e = Engine.new(move home)
+        defer Engine.close(move e)
+        let s = State {}
+        s.queue.push(.Check)
+        settle(mut e, mut s)
+        assert !s.checking
+        assert s.setup.blood == .Have("0.0.19") && s.setup.latest == "0.0.22"
+        assert s.setup.clang == .Missing && s.setup.git == .Have("")
+        assert s.setup.fixes().len() == 2
+
+        put("$bin/clang", "#!/bin/sh\necho 'Ubuntu clang version 14.0.0-1'\n")?
+        s.queue.push(.Check)
+        settle(mut e, mut s)
+        assert s.setup.clang == .Have("14")
+        // The newest one counts.
+        put("$bin/clang-19", "#!/bin/sh\necho 'Ubuntu clang version 19.1.1'\n")?
+        std.sys.Fs.remove("$bin/blood")?
+        s.queue.push(.Check)
+        settle(mut e, mut s)
+        assert s.setup.clang == .Have("19") && s.setup.blood == .Missing
+        assert s.setup.fixes().len() == 1
+    }
+}
+
+test "a build that can't find clang brings the setup panel back" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let td = std.r#test.TempDir.with_prefix("bank")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home = set_up(td.path())?
+        let e = Engine.new(home.clone())
+        defer Engine.close(move e)
+        let s = State { show_setup: false }
+        s.queue.push(.Fetch(linked("o/r")))
+        settle(mut e, mut s)
+        std.sys.write_text("${home.src(linked("o/r"))}/no-clang", "")?
+        s.queue.push(.Build { repo: linked("o/r"), entry: "app.main" })
+        settle(mut e, mut s)
+        assert s.trouble is .Some(t) && t.what.contains("couldn't find it")
+        assert s.show_setup && s.setup.blood == .Have("0.0.19")
+    }
+}

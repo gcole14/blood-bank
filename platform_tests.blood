@@ -1,0 +1,37 @@
+namespace bank
+
+test "each system keeps the library where it keeps such things" {
+    let a = Around { user: "/u", local: "C:\\Users\\u\\AppData\\Local", windows: "C:\\Windows", path: "P" }
+    assert data_dir(.MacOs, a) == "/u/Library/Application Support/Blood Bank"
+    assert data_dir(.Linux, a) == "/u/.local/share/blood-bank"
+    assert data_dir(.Linux, Around { user: "/u", data: "/x" }) == "/x/blood-bank"
+    assert data_dir(.Windows, a) == "C:/Users/u/AppData/Local/Blood Bank"
+    assert search_path(.Windows, a) == "P;C:\\Users\\u\\AppData\\Local\\Programs\\Blood\\bin;C:\\Windows\\System32;C:\\Windows"
+    assert search_path(.Linux, a).starts_with("P:/u/.blood/bin:")
+}
+
+test "only windows gets a short store, one for each repository" {
+    let a = Repo { owner: "o", name: "r" }
+    let h = Home { root: "C:/x", path: "", os: .Windows }
+    let store = h.store(a) ?? ""
+    assert store.starts_with("C:/x/store/") && store.len() <= 21
+    assert h.store(Repo { owner: "O", name: "R" }) == h.store(a)
+    assert h.store(Repo { owner: "o", name: "s" }) != h.store(a)
+    assert Home { root: "/x", path: "", os: .Linux }.store(a) == .None
+    assert h.binary(a, "a.main") == "C:/x/apps/o/r/bin/a.main.exe"
+}
+
+test "folders and pages open with the system's own program" {
+    assert opener(.MacOs, "/a b") == ["open", "/a b"]
+    assert opener(.Linux, "https://github.com/o/r") == ["xdg-open", "https://github.com/o/r"]
+    assert opener(.Windows, "C:/a b/src") == ["explorer", "C:\\a b\\src"]
+    assert opener(.Windows, "https://github.com/o/r")[2] == "https://github.com/o/r"
+}
+
+test "terminal programs get a terminal" {
+    let linux = in_terminal(.Linux, "/b")
+    assert linux.len() == 8
+    assert linux[7] == ["xterm", "-e", "/b"]
+    assert in_terminal(.MacOs, "/b") == [["open", "-a", "Terminal", "/b"]]
+    assert in_terminal(.Windows, "C:/x y/b.exe") == [["cmd", "/c", "start", "", "cmd", "/k", "C:\\x y\\b.exe"]]
+}

@@ -1,0 +1,98 @@
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BLOOD: 0.0.22
+  WGPU: v29.0.1.1
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://github.com/anomalyco/blood/raw/v$BLOOD/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: ./build.sh --test
+      - run: ./build.sh
+      - run: ./build.sh --shots
+      - name: Open the app and see that it stays open
+        run: |
+          "dist/Blood Bank.app/Contents/MacOS/Blood Bank" & pid=$!
+          sleep 8
+          screencapture -x target/shots/desktop.png || true
+          kill $pid
+      - run: ditto -c -k --keepParent "dist/Blood Bank.app" dist/blood-bank-mac-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: |
+            dist/*.zip
+            target/shots
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood and what its windows need
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 patchelf pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libxcb-xkb-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev mesa-vulkan-drivers xvfb
+          curl -fsSL -o "$RUNNER_TEMP/wgpu.zip" "https://github.com/gfx-rs/wgpu-native/releases/download/$WGPU/wgpu-linux-x86_64-release.zip"
+          sudo unzip -q "$RUNNER_TEMP/wgpu.zip" -d /usr/local
+          sudo ldconfig
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://github.com/anomalyco/blood/raw/v$BLOOD/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
+      - run: ./build.sh --test
+      - run: ./build.sh
+      - run: ./build.sh --shots
+      - name: Open the app and see that it stays open
+        run: |
+          code=0
+          timeout 8 xvfb-run -a dist/blood-bank/blood-bank || code=$?
+          test $code = 124
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/*.tar.gz
+            target/shots
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://github.com/anomalyco/blood/raw/v$env:BLOOD/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version $env:BLOOD
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - run: .\build.ps1 -Test
+        shell: pwsh
+      - run: .\build.ps1
+        shell: pwsh
+      - run: .\build.ps1 -Shots
+        shell: pwsh
+      - name: Open the app and see that it stays open
+        shell: pwsh
+        run: |
+          $p = Start-Process "dist\Blood Bank\Blood Bank.exe" -PassThru
+          Start-Sleep 8
+          if ($p.HasExited) { throw "it closed with $($p.ExitCode)" }
+          Stop-Process $p
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.zip
+            target/shots

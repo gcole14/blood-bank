@@ -1,0 +1,77 @@
+/// Draws every screen with made-up contents, and the app icon, to PNG files in `target/shots`. For
+/// looking at the design without a network: `./build.sh --shots`, or `.\build.ps1 -Shots`.
+namespace bank.shots
+
+pub fn main() -> u8 needs { std.sys.Fs } {
+    provide { ui.WindowHost, std.os.Libc } {
+        let _ = try std.sys.Fs.make_dir_all("target/shots")
+        let icon = bank.app_icon()
+        let png = image.png_encode(image.Image { w: icon.w.to_u32(), h: icon.h.to_u32(), pixels: icon.px.clone() }) ?? []
+        let _ = try std.sys.Fs.write("target/shots/icon.png", png)
+        shot("empty", bank.State {})
+        shot("library", library_state())
+        let going = library_state()
+        going.work = .Some(bank.Work { task: .Build { repo: made_up("someone/pulse"), entry: "pulse.main" }, line: "compiling pulse.view" })
+        going.beat = 22
+        shot("building", move going)
+        let bad = library_state()
+        bad.picked = .Some(2)
+        bad.trouble = .Some(bank.Trouble { what: "ledger.main didn't build.", log: ["ledger/main.blood:12:5: unbound_name: Rows is not bound", "error: 1 definition(s) refused"] })
+        shot("trouble", move bad)
+        let look = library_state()
+        look.tab = .Discover
+        look.shelf = .Ready
+        look.found = [
+            bank.Found { full_name: "someone/pulse", description: .Some("a metronome that listens to you"), stargazers_count: 412 }
+            bank.Found { full_name: "another-person/a-rather-long-repository-name", description: .Some("fast local search over everything you wrote down, with a window, a terminal version and a small server that other programs on your network can ask"), stargazers_count: 96 }
+            bank.Found { full_name: "third/quiet", stargazers_count: 3, archived: true }
+        ]
+        shot("discover", move look)
+        shot("setup", bank.State { copied: "winget install LLVM.LLVM", setup: bank.Setup { os: .Windows, blood: .Have("0.0.19"), latest: "0.0.22", clang: .Missing, msvc: .Missing, git: .Missing } })
+        let old_blood = bank.Setup { os: .Linux, blood: .Have("0.0.19"), latest: "0.0.22" }
+        let update = library_state()
+        update.setup = bank.Setup { os: .Linux, blood: .Have("0.0.19"), latest: "0.0.22" }
+        shot("update", move update)
+        shot("tools", bank.State { tab: .Tools, setup: old_blood })
+    }
+    0
+}
+
+priv fn made_up(slug: str) -> bank.Repo { bank.Repo.parse(slug) ?? bank.Repo { owner: "", name: "" } }
+
+priv fn caps(some: [bank.Cap]) -> bank.CapSet {
+    let bits: u32 = 0
+    for i in 0..bank.CAPS.len() {
+        for c in some { if c == bank.CAPS[i] { bits |= bank.cap_bit(i) } }
+    }
+    bank.CapSet { bits }
+}
+
+priv fn library_state() -> bank.State {
+    bank.State {
+        picked: .Some(0)
+        apps: [
+            bank.App { repo: made_up("someone/pulse"), programs: [
+                bank.Program { entry: "pulse.main", dir: "", reach: caps([.Fs, .Net]), limited: true, native: true, window: true, built: true }
+                bank.Program { entry: "pulse.cli", dir: "", reach: caps([.Stdio]), limited: true }
+            ] }
+            bank.App { repo: made_up("another-person/notes"), programs: [] }
+            bank.App { repo: made_up("third/ledger"), programs: [bank.Program { entry: "ledger.main", dir: "" }] }
+        ]
+    }
+}
+
+priv fn shot(name: str, move s: bank.State) needs { std.sys.Fs, ui.WindowHost, std.os.Libc } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, bank.Msg>()
+    defer r.close()
+    r.set_fonts(bank.fonts(bank.font_dir()))
+    for i in 0..4 {
+        if !r.next(mut s, bank.shell, bank.draw, bank.on) { return }
+        r.with_window(ui.app.MAIN, { mut w =>
+            if i == 0 { s.art = bank.Art.load(mut w) }
+            if i == 3 { let _ = w.screenshot("target/shots/$name.png") }
+        })
+        r.invalidate_all()
+        r.wake_now()
+    }
+}

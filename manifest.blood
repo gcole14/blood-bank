@@ -1,0 +1,213 @@
+/// Reads `package.blood` without running it. A manifest is a Blood literal, so this is a small
+/// scanner: strings, names and punctuation, with comments dropped.
+///
+/// What it finds is what the package *says*. Blood holds a program to its `caps`; it can't hold C
+/// code to anything, which is why `native` is reported on its own.
+namespace bank
+
+@derive(Eq, Show, Copy)
+pub enum Cap { Fs, Net, Process, Env, Stdio, Tty, Clock, Random, Db, Scheduler }
+
+pub const CAPS: [Cap; 10] = [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+
+priv const CAP_NAMES: [str; 10] = ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random", "Db", "Scheduler"]
+
+/// A set of capabilities, one bit for each of `CAPS`.
+@derive(Eq, Show, Copy)
+pub struct CapSet { bits: u32 = 0 }
+
+pub fn cap_bit(i: u64) -> u32 { 1u32 << i.to_u32() }
+
+pub fn CapSet.has(s: CapSet, c: Cap) -> bool {
+    for i in 0..CAPS.len() {
+        if CAPS[i] == c { return s.bits & cap_bit(i) != 0 }
+    }
+    false
+}
+
+priv fn CapSet.add_named(mut s: CapSet, name: str) {
+    for i in 0..CAP_NAMES.len() {
+        if CAP_NAMES[i] == name { s.bits |= cap_bit(i) }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Manifest {
+    name: str = ""
+    /// The function `blood run` starts. A library has none.
+    entry: Option<str> = .None
+    /// The package's own `caps`. `.None` when it doesn't set a limit.
+    caps: Option<CapSet> = .None
+    /// What it lets its dependencies do.
+    lent: CapSet = CapSet {}
+    /// It has C code of its own, or a dependency from outside Blood that does.
+    native: bool = false
+    /// It opens windows rather than running in a terminal.
+    window: bool = false
+    /// The version of Blood it has to be built with.
+    toolchain: Option<str> = .None
+}
+
+/// Everything the program may do, by its own account.
+pub fn Manifest.reach(m: Manifest) -> CapSet {
+    let own = m.caps ?? CapSet {}
+    CapSet { bits: own.bits | m.lent.bits }
+}
+
+priv enum Lex { Text(str), Word(str), Mark(u8) }
+
+priv fn word_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+priv fn lex(src: str) -> Vec<Lex> {
+    let out: Vec<Lex> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '/' && i + 1 < n && src.byte(i + 1) == '/' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+        } else if b == '"' {
+            let from = i + 1
+            i = from
+            while i < n && src.byte(i) != '"' {
+                i += if src.byte(i) == '\\' { 2 } else { 1 }
+            }
+            let to = if i < n { i } else { n }
+            out.push(.Text(src[from..to].clone()))
+            i += 1
+        } else if word_start(b) {
+            let from = i
+            while i < n && (word_start(src.byte(i)) || (src.byte(i) >= '0' && src.byte(i) <= '9')) { i += 1 }
+            out.push(.Word(src[from..i].clone()))
+        } else {
+            if b > ' ' { out.push(.Mark(b)) }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn is_mark(toks: Vec<Lex>, at: u64, m: u8) -> bool {
+    at < toks.len() && toks[at] is .Mark(b) && b == m
+}
+
+priv fn word_at(toks: Vec<Lex>, at: u64) -> str {
+    if at < toks.len() && toks[at] is .Word(w) { w.clone() } else { "" }
+}
+
+priv fn text_at(toks: Vec<Lex>, at: u64) -> str {
+    if at < toks.len() && toks[at] is .Text(t) { t.clone() } else { "" }
+}
+
+/// The names in `[.Fs, .Net]`, whose `[` is at `at`.
+priv fn caps_at(toks: Vec<Lex>, at: u64) -> CapSet {
+    let set = CapSet {}
+    let i = at
+    while i < toks.len() && !is_mark(toks, i, ']') {
+        set.add_named(word_at(toks, i))
+        i += 1
+    }
+    set
+}
+
+/// The index just past the list or block that opens at `at`.
+priv fn past_block(toks: Vec<Lex>, at: u64) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < toks.len() {
+        if toks[i] is .Mark(b) {
+            if b == '[' || b == '{' { depth += 1 }
+            if b == ']' || b == '}' {
+                if depth <= 1 { return i + 1 }
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+pub fn Manifest.read(src: str) -> Manifest {
+    let toks = lex(src)
+    let m = Manifest {}
+    // The struct each open brace belongs to, innermost last.
+    let inside: Vec<str> = []
+    let dep_native = false
+    let dep_foreign = false
+    let i: u64 = 0
+    while i < toks.len() {
+        if is_mark(toks, i, '{') {
+            let opened = if i > 0 { word_at(toks, i - 1) } else { "" }
+            // `source: .Git { .. }` opens a brace inside a Dep, so only a Dep starts afresh.
+            if opened == "Dep" {
+                dep_native = false
+                dep_foreign = true
+            }
+            inside.push(opened)
+            i += 1
+            continue
+        }
+        if is_mark(toks, i, '}') {
+            let closed = inside.pop() ?? ""
+            if closed == "Dep" && dep_native && dep_foreign { m.native = true }
+            i += 1
+            continue
+        }
+        let key = word_at(toks, i)
+        if key.is_empty() || !is_mark(toks, i + 1, ':') {
+            i += 1
+            continue
+        }
+        let owner = if inside.len() > 0 { inside[inside.len() - 1].clone() } else { "" }
+        let value = i + 2
+        i = value
+        if owner == "Package" {
+            if key == "name" { m.name = text_at(toks, value) }
+            if key == "entry" {
+                let e = text_at(toks, value)
+                if entry_ok(e) { m.entry = .Some(e) }
+            }
+            if key == "caps" { m.caps = .Some(caps_at(toks, value)) }
+            if key == "ffi" { m.native = true }
+            if key == "toolchain" {
+                let wants = text_at(toks, value)
+                if version_of(wants) is .Some(_) { m.toolchain = .Some(wants) }
+            }
+            if key == "test_deps" || key == "test_caps" || key == "batches" { i = past_block(toks, value) }
+        } else if owner == "Dep" {
+            if key == "name" {
+                let dep = text_at(toks, value)
+                if dep == "ui" || dep == "ui.app" { m.window = true }
+            }
+            if key == "source" { dep_foreign = word_at(toks, value + 1) != "Blood" }
+            if key == "allow_ffi" { dep_native = word_at(toks, value) == "true" }
+        }
+        if (owner == "Dep" || owner == "Grant") && key == "caps" {
+            m.lent.bits |= caps_at(toks, value).bits
+        }
+    }
+    m
+}
+
+/// An entry becomes an argument to `blood build` and a file name, so it has to look like one.
+pub fn entry_ok(e: str) -> bool {
+    if e.is_empty() || e.len() > 128 || !word_start(e.byte(0)) { return false }
+    for i in 0..e.len() {
+        let b = e.byte(i)
+        if !word_start(b) && !(b >= '0' && b <= '9') && b != '.' && b != '-' { return false }
+    }
+    !e.contains("..")
+}
+
+/// What a capability lets a program do, in the words shown before you build it. `.None` for the
+/// ones that can't surprise anyone.
+pub fn Cap.meaning(c: Cap) -> Option<(str, str)> {
+    match c {
+        .Fs => .Some(("files", "reads and writes your files"))
+        .Net => .Some(("network", "connects to the internet"))
+        .Process => .Some(("programs", "starts other programs"))
+        .Db => .Some(("database", "opens databases"))
+        .Env => .Some(("env", "reads environment variables"))
+        .Stdio | .Tty | .Clock | .Random | .Scheduler => .None
+    }
+}

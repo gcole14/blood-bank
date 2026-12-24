@@ -1,0 +1,43 @@
+namespace bank
+
+priv fn slug_of(link: str) -> str {
+    let r = Repo.parse(link) catch { e => return "bad: ${e}" }
+    r.slug()
+}
+
+test "every way of writing a github link finds the same repository" {
+    for link in [
+        "gcole14/Heart",
+        "  gcole14/Heart  ",
+        "github:gcole14/Heart",
+        "github.com/gcole14/Heart",
+        "https://github.com/gcole14/Heart",
+        "http://www.github.com/gcole14/Heart/",
+        "https://github.com/gcole14/Heart.git",
+        "https://github.com/gcole14/Heart/tree/main/pkg",
+        "https://github.com/gcole14/Heart?tab=readme-ov-file#install",
+        "git@github.com:gcole14/Heart.git",
+        "ssh://git@github.com/gcole14/Heart.git",
+    ] {
+        assert slug_of(link) == "gcole14/Heart"
+    }
+}
+
+test "a link that isn't a repository is refused" {
+    assert slug_of("") == "bad: BadLink.Empty"
+    assert slug_of("https://gitlab.com/a/b") == "bad: BadLink.NotGitHub"
+    assert slug_of("https://github.com.evil.example/a/b") == "bad: BadLink.NotGitHub"
+    assert slug_of("https://github.com/gcole14") == "bad: BadLink.NoRepo"
+    assert slug_of("heart") == "bad: BadLink.NoRepo"
+}
+
+test "a name can't become a flag or leave the library folder" {
+    for link in ["a/..", "a/.git", "../b", "-x/b", "a/-b", "a/b c", "a/b;rm", "a/$(b)", "a/b\nc"] {
+        assert slug_of(link) == "bad: BadLink.BadName"
+    }
+}
+
+test "names match whatever their case" {
+    assert Repo.parse("Gcole14/HEART")?.same(Repo.parse("gcole14/heart")?)
+    assert !Repo.parse("gcole14/heart")?.same(Repo.parse("gcole14/vapor")?)
+}

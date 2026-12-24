@@ -1,0 +1,55 @@
+/// Blood Bank: finds, downloads, builds and opens programs written in Blood.
+namespace bank
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    provide { ui.WindowHost, std.os.Libc } { run() }
+    0
+}
+
+priv fn run() needs { std.sys.Fs, std.sys.Env, std.sys.Process, ui.WindowHost, std.os.Libc } {
+    let e = Engine.new(Home.find())
+    defer Engine.close(move e)
+    let s = State {}
+    e.refresh(mut s)
+    e.begin_check(mut s)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_fonts(fonts(font_dir()))
+    let drawn = false
+    while r.next(mut s, shell, draw, on) {
+        if !drawn {
+            r.with_window(ui.app.MAIN, { mut w => s.art = Art.load(mut w) })
+            drawn = true
+            r.invalidate_all()
+        }
+        if s.copy is .Some(_) {
+            let text = std.mem.take(mut s.copy) ?? ""
+            r.with_window(ui.app.MAIN, { mut w => if w.clipboard_write(text) { s.copied = text.clone() } })
+            r.invalidate_all()
+        }
+        if e.turn(mut s) { r.invalidate_all() }
+    }
+}
+
+pub fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let spec = ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: 1040.0, h: 720.0 }, min: .Some(ui.app.Size { w: 860.0, h: 580.0 }) } }
+    sh.window_with(ui.app.MAIN, "Blood Bank", spec)
+    // Fast enough to follow a build, and nothing at all when there's nothing to follow.
+    if s.busy() || s.checking || (s.shelf is .Loading) {
+        sh.every("work", std.time.millis(100), .Tick)
+    } else if !s.live.is_empty() {
+        sh.every("live", std.time.millis(1000), .Tick)
+    }
+}
+
+/// The `fonts` folder shipped with the program, or `assets/fonts` in a checkout.
+pub fn font_dir() -> str needs { std.sys.Fs, std.os.Libc } {
+    let exe = slashes(std.os.self_path() ?? "")
+    if (try std.text.rfind(exe, "/")).ok() is .Some(cut) {
+        for beside in ["fonts", "../Resources/fonts"] {
+            let bundled = "${exe[0..cut]}/$beside"
+            if std.sys.Fs.exists(bundled) ?? false { return bundled }
+        }
+    }
+    "./assets/fonts"
+}

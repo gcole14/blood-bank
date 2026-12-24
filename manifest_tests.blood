@@ -1,0 +1,74 @@
+namespace bank
+
+test "a program with declared limits" {
+    let m = Manifest.read("""
+/// a comment with name: "wrong" in it
+Package {
+    name: "blooddb"
+    entry: "blooddb.main" // the entry
+    caps: [.Env, .Stdio, .Fs]
+}
+""")
+    assert m.name == "blooddb"
+    assert m.entry == .Some("blooddb.main")
+    assert m.reach().has(.Fs) && m.reach().has(.Env) && !m.reach().has(.Net)
+    assert !m.native && !m.window
+}
+
+test "a dependency's grants count, and its name and caps aren't mistaken for the package's" {
+    let m = Manifest.read("""
+Package {
+    deps: [Dep { name: "http", source: .Blood, caps: [.Net, .Clock] }, Dep { name: "ui", source: .Blood, allow_ffi: true }]
+    grants: [Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }]
+    name: "fetcher"
+    entry: "fetcher.main"
+}
+""")
+    assert m.name == "fetcher"
+    assert m.caps is .None
+    assert m.reach().has(.Net) && m.reach().has(.Fs) && !m.reach().has(.Process)
+    assert m.window
+    // `ui` is Blood's own, so its native code isn't news.
+    assert !m.native
+}
+
+test "native code is reported when it comes from the package or a stranger" {
+    assert Manifest.read("Package { name: \"a\", ffi: Ffi { symbols: [\"x\"] } }").native
+    assert Manifest.read("Package { name: \"a\", deps: [Dep { name: \"z\", source: .Git { url: \"u\", rev: \"r\" }, allow_ffi: true }] }").native
+    assert Manifest.read("Package { name: \"a\", deps: [Dep { name: \"z\", allow_ffi: true, source: .Git { url: \"u\" } }] }").native
+}
+
+test "what tests may do is not what the program may do" {
+    let m = Manifest.read("""
+Package {
+    name: "lib"
+    caps: []
+    test_caps: [.Fs, .Net]
+    test_deps: [Dep { name: "ui", source: .Blood, caps: [.Process] }]
+}
+""")
+    assert m.entry is .None
+    assert m.caps == .Some(CapSet {})
+    assert m.reach() == CapSet {}
+    assert !m.window
+}
+
+test "the version of blood it asks for is read, if it is one" {
+    assert Manifest.read("Package { toolchain: \"0.0.22\" }").toolchain == .Some("0.0.22")
+    assert Manifest.read("Package { toolchain: \"latest\" }").toolchain == .None
+}
+
+test "an entry that could be a flag or a path is ignored" {
+    for bad in ["-o", "../x", "a/b", "a b", "a..b", ""] {
+        assert !entry_ok(bad)
+    }
+    assert entry_ok("blood-messages.app_2.main")
+}
+
+test "broken manifests end in a manifest, not a trap" (seed: u64, mut random: std.Tape) {
+    let pieces = ["Package", "{", "}", "[", "]", ":", "\"", "\\", "caps", "Dep", "name", ".Fs", "//", "\n", "entry", "é"]
+    let src = ""
+    for _ in 0..random.pick(40) { src.push(pieces[random.pick(pieces.len())]) }
+    let m = Manifest.read(src)
+    assert entry_ok(m.entry ?? "a.b")
+}

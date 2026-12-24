@@ -1,0 +1,55 @@
+namespace bank
+
+test "versions compare as numbers" {
+    assert is_older("0.0.9", "0.0.10")
+    assert is_older("0.9.9", "1.0.0")
+    assert !is_older("0.0.22", "0.0.22")
+    assert !is_older("0.1.0", "0.0.22")
+    // What isn't a version is never out of date.
+    for odd in ["", "0.0", "0.0.x", "0.0.1.2", "v0.0.1", "0.0.99999999999999999999"] {
+        assert version_of(odd) is .None
+        assert !is_older(odd, "0.0.22") && !is_older("0.0.1", odd)
+    }
+}
+
+test "what the programs print is read" {
+    assert read_blood("blood 0.0.19 (#dee9d7ba, store vintage #c0ae8ad1)\n") == .Have("0.0.19")
+    assert read_blood("command not found") == .Unknown
+    assert read_latest("HTTP/1.1 302 Found\r\nServer: github.com\r\nLocation: https://github.com/anomalyco/blood/releases/tag/v0.0.22\r\n\r\n") == "0.0.22"
+    assert read_latest("HTTP/2 302\nlocation: https://github.com/anomalyco/blood/releases\n") == ""
+    assert read_latest("") == ""
+    assert read_clang("Ubuntu clang version 20.1.2 (0ubuntu1~24.04.3)\nTarget: x") == (Part.Have("20"), false)
+    assert read_clang("Apple clang version 17.0.0 (clang-1700.0.13.3)") == (Part.Have("17"), true)
+    assert read_clang("gcc (Debian) 12") == (Part.Have(""), false)
+}
+
+priv fn names(x: Setup) -> str {
+    let out = ""
+    for f in x.fixes() { out = "$out${f.what} " }
+    out
+}
+
+test "only what's wrong is mentioned" {
+    let good = Setup { os: .Windows, blood: .Have("0.0.22"), latest: "0.0.22", clang: .Have("21"), msvc: .Have(""), git: .Have("") }
+    assert names(good) == ""
+    // Not knowing isn't a reason to say something.
+    assert names(Setup {}) == ""
+    assert names(Setup { blood: .Have("0.0.19") }) == ""
+    assert names(Setup { os: .Windows, blood: .Missing, clang: .Missing, msvc: .Missing, git: .Missing }) == "blood llvm c++ tools git "
+    let old = Setup { os: .Linux, blood: .Have("0.0.19"), latest: "0.0.22", clang: .Have("14") }
+    let fixes = old.fixes()
+    assert fixes.len() == 2
+    assert fixes[0].command == "blood update" && !fixes[0].needed
+    assert fixes[1].why.contains("clang 14") && fixes[1].needed
+    assert names(Setup { os: .MacOs, clang: .Have("16"), apple_clang: true }) == "clang "
+    assert names(Setup { os: .MacOs, clang: .Have("16") }) == ""
+    assert Setup { os: .MacOs, clang: .Missing }.fixes()[0].command == "xcode-select --install"
+}
+
+test "clang is looked for where blood looks" {
+    assert clang_dirs(.Linux, "/u").is_empty()
+    let dirs = clang_dirs(.Windows, "C:\\Users\\u")
+    assert dirs.contains("C:\\Program Files\\LLVM\\bin")
+    assert dirs.contains("C:\\Users\\u\\scoop\\apps\\llvm\\current\\bin")
+    assert dirs.contains("C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Tools\\Llvm\\x64\\bin")
+}
