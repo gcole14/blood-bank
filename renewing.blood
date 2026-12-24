@@ -2,6 +2,8 @@
 /// the new one is downloaded, matches its checksum and has been started once.
 namespace bank
 
+priv const DOES_NOT_RUN: str = "the new version doesn't run on this computer, so you still have the old one."
+
 @derive(Copy, Eq)
 priv enum RenewStep { Look, Get, Unpack, Try }
 
@@ -14,18 +16,20 @@ pub linear struct Renewer {
     windows: str
     step: RenewStep
     want: str
+    /// The beat it was started at.
+    since: u64
     child: Vec<std.sys.IoChild>
 }
 
 pub fn Renewer.new(place: Option<Place>, windows: str) -> Renewer {
     Renewer {
         place: place.clone(), cpu: std.os.host_cpu(), version: VERSION.clone(), windows: windows.clone()
-        step: .Look, want: "", child: Vec.new_linear<std.sys.IoChild>()
+        step: .Look, want: "", since: 0, child: Vec.new_linear<std.sys.IoChild>()
     }
 }
 
 pub fn Renewer.close(move r: Renewer) needs { std.sys.Process } {
-    let Renewer { place: _, cpu: _, version: _, windows: _, step: _, want: _, child } = move r
+    let Renewer { place: _, cpu: _, version: _, windows: _, step: _, want: _, since: _, child } = move r
     Vec.drain_with(move child) { move c => std.sys.IoChild.abort(move c) }
 }
 
@@ -41,6 +45,7 @@ priv fn Engine.renew_with(mut e: Engine, mut s: State, step: RenewStep, argv: Ve
     match move ran {
         .Ok(c) => {
             e.renewer.step = step
+            e.renewer.since = s.beat
             e.renewer.child.push_linear(move c)
             true
         }
@@ -91,6 +96,12 @@ pub fn Engine.turn_renewal(mut e: Engine, mut s: State) -> bool needs { std.sys.
         return true
     }
     if e.renewer.child.is_empty() { return false }
+    // A version that opens its window instead of answering would never end. The beat is ten a second.
+    if e.renewer.step == .Try && s.beat > e.renewer.since + 200 {
+        while (try e.renewer.child.pop_linear()).ok() is .Some(c) { std.sys.IoChild.abort(move c) }
+        broken(mut s, e.renewer.want.clone(), DOES_NOT_RUN)
+        return true
+    }
     let .Some(exit) = exit_of(mut e.renewer.child[0]) else { return false }
     if (try e.renewer.child.pop_linear()).ok() is .Some(c) { let _ = try std.sys.IoChild.close_exit(move c) }
     let fine = exit == .Code(0)
@@ -136,7 +147,7 @@ pub fn Engine.turn_renewal(mut e: Engine, mut s: State) -> bool needs { std.sys.
             if fine && said.trim() == version_line(version) {
                 s.renewal = .Ready(version)
             } else {
-                broken(mut s, version, "the new version doesn't run on this computer, so you still have the old one.")
+                broken(mut s, version, DOES_NOT_RUN)
             }
         }
     }

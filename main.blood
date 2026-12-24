@@ -2,8 +2,8 @@
 namespace bank
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    // An update is asked this before it replaces anything.
-    if std.sys.Env.arg(1) == .Some("--version") {
+    // An update is asked this before it replaces anything. Blood counts from the first real argument.
+    if std.sys.Env.arg(0) == .Some("--version") {
         let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${version_line(VERSION)}\n").view_of())
         return 0
     }

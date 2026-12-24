@@ -28,7 +28,7 @@ jobs:
           mkdir unpacked && ditto -x -k dist/*.zip unpacked
           app="unpacked/Blood Bank.app"
           codesign --verify --strict "$app"
-          "$app/Contents/MacOS/Blood Bank" --version
+          test "$(perl -e 'alarm 20; exec @ARGV' "$app/Contents/MacOS/Blood Bank" --version)" = "blood bank $(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)"
           "$app/Contents/MacOS/Blood Bank" & pid=$!
           sleep 8
           screencapture -x target/shots/desktop.png || true
@@ -61,7 +61,7 @@ jobs:
       - name: Open the app and see that it stays open
         run: |
           mkdir unpacked && tar -xzf dist/*.tar.gz -C unpacked
-          unpacked/blood-bank/blood-bank --version
+          test "$(timeout 20 unpacked/blood-bank/blood-bank --version)" = "blood bank $(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)"
           code=0
           timeout 8 xvfb-run -a unpacked/blood-bank/blood-bank || code=$?
           test $code = 124
@@ -95,8 +95,9 @@ jobs:
           mkdir unpacked | Out-Null
           & "$env:SystemRoot\System32\tar.exe" -xf (Get-Item dist\*.zip) -C unpacked
           if ($LASTEXITCODE) { throw "the zip didn't unpack" }
-          $p = Start-Process "unpacked\Blood Bank\Blood Bank.exe" --version -PassThru -Wait
-          if ($p.ExitCode) { throw "--version ended with $($p.ExitCode)" }
+          $p = Start-Process "unpacked\Blood Bank\Blood Bank.exe" --version -PassThru -RedirectStandardOutput said.txt
+          if (-not $p.WaitForExit(20000)) { Stop-Process $p; throw "--version never ended" }
+          if ((Get-Content said.txt) -notmatch '^blood bank \d+\.\d+\.\d+$') { throw "--version said $(Get-Content said.txt)" }
           $p = Start-Process "unpacked\Blood Bank\Blood Bank.exe" -PassThru
           Start-Sleep 8
           if ($p.HasExited) { throw "it closed with $($p.ExitCode)" }

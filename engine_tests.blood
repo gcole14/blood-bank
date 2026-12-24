@@ -310,6 +310,10 @@ priv fn release(root: str, os: std.os.Os, cpu: std.os.CpuArch, says: str) needs 
     put("$top/$exe", copy_of(says))?
     std.sys.write_text("$top/fonts/same", "same")?
     std.sys.write_text("$top/fonts/new", "new")?
+    pack(root, os, cpu)?
+}
+
+priv fn pack(root: str, os: std.os.Os, cpu: std.os.CpuArch) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let file = "$root/release/${package_for(os, cpu, "99.0.0") ?? ""}"
     let _ = std.sys.run_argvs([["tar", "-czf", file.clone(), "-C", "$root/made", package_top(os)]], 1)?
     let bytes = std.sys.Fs.read(file)?
@@ -349,6 +353,20 @@ test "an update replaces the program and starts it, or changes nothing" {
             release(root, os, cpu, "98.0.0")?
             s.queue.push(.Renew("99.0.0"))
             settle(mut e, mut s)
+            assert s.renewal is .Failed { why, .. } && why.contains("doesn't run")
+            assert !s.leave && std.sys.Fs.read_text(exe)? == copy_of("0.1.0")
+
+            // One that never answers. The window's timer moves the beat.
+            release(root, os, cpu, "99.0.0")?
+            put("$root/made/${package_top(os)}/${place.exe}", "#!/bin/sh\nexec sleep 30\n")?
+            pack(root, os, cpu)?
+            s.queue.push(.Renew("99.0.0"))
+            for _ in 0..1000 {
+                let _ = e.turn(mut s)
+                if s.renewal is .Failed { .. } && s.queue.is_empty() { if s.beat > 0 { break } }
+                s.beat += 1
+                std.time.sleep(std.time.millis(10))
+            }
             assert s.renewal is .Failed { why, .. } && why.contains("doesn't run")
             assert !s.leave && std.sys.Fs.read_text(exe)? == copy_of("0.1.0")
 

@@ -9,7 +9,9 @@ Set-Location $PSScriptRoot
 $version = [regex]::Match((Get-Content package.blood -Raw), '(?m)^ *version: "(.*)"').Groups[1].Value
 if (-not (Select-String -Quiet -SimpleMatch "VERSION: str = `"$version`"" renew.blood)) { throw 'package.blood and renew.blood have different versions' }
 # Blood's own file names are so long that Windows refuses them inside a deep folder.
-$store = Join-Path $env:LOCALAPPDATA 'Blood Bank\store\self'
+# It keeps one folder for each checkout, because Blood ties it to the first that uses it.
+$key = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($PSScriptRoot.ToLower())), 0, 4) -replace '-'
+$store = Join-Path $env:LOCALAPPDATA "Blood Bank\store\self-$key"
 New-Item -ItemType Directory -Force $store | Out-Null
 
 function Invoke-Blood {
