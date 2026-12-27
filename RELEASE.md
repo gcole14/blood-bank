@@ -1,13 +1,15 @@
-The first release of Blood Bank, an app manager for programs written in [Blood](https://blood-lang.org).
+Blood Bank now has a Windows installer. Blood Bank is an app manager for programs written in
+[Blood](https://blood-lang.org).
 
-- Paste a GitHub link, see what the program may touch, then build it and open it.
-- Search GitHub for projects made with Blood.
-- Install or update Blood, LLVM and whatever else is missing with a button.
-- Blood Bank looks for its own updates, and offers to update and restart.
+- The installer adds Blood Bank to the Start menu and to Settings > Apps, where you can uninstall it. It's
+  for your user only and doesn't need an administrator. Uninstalling keeps your library.
+- When an installed copy updates itself, the version in Settings > Apps follows.
+- A copy from the zip keeps working and updating as before. To have it in Settings > Apps, run the installer
+  once and delete the old folder.
 
 | system | file |
 | --- | --- |
-| Windows 10 or 11, x64 | `windows-x64.zip` |
+| Windows 10 or 11, x64 | `windows-x64-setup.exe`, or `windows-x64.zip` to run it without installing |
 | Linux, x64 (Ubuntu 24.04 or as new) | `linux-x86_64.tar.gz` |
 | macOS 15, Apple Silicon | `macos-arm64.zip` |
 

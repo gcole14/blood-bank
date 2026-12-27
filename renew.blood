@@ -3,7 +3,10 @@
 namespace bank
 
 /// The same as in `package.blood`. The build scripts refuse to build when they differ.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
+
+/// What the Windows installer calls Blood Bank. The same as in `installer.iss`, which the build checks too.
+pub const APP_ID: str = "gcole14.BloodBank"
 
 pub const RELEASES: str = "https://github.com/gcole14/blood-bank/releases"
 
@@ -78,6 +81,17 @@ pub fn unpack(os: std.os.Os, windows: str, file: str, into: str) -> Vec<str> {
 
 pub fn start_again(os: std.os.Os, p: Place) -> Vec<str> {
     if os is .MacOs { ["open", "-n", p.dir.clone()] } else { ["${p.dir}/${p.exe}"] }
+}
+
+/// What the Windows installer leaves next to the program. A copy from the zip doesn't have it.
+pub const UNINSTALLER: str = "unins000.exe"
+
+/// Tells the list of installed apps which version is there now, since the installer only knows its own.
+pub fn list_version(windows: str, version: str) -> Vec<str> {
+    [
+        "$windows\\System32\\reg.exe", "add", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${APP_ID}_is1"
+        "/v", "DisplayVersion", "/t", "REG_SZ", "/d", version.clone(), "/f"
+    ]
 }
 
 /// The checksum of `file` in a list like the one `sha256sum` writes.

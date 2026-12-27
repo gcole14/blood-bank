@@ -26,3 +26,10 @@ test "checksums are found by the whole name and computed right" {
     assert sum_for(list, "c.zip") == .Some(abc)
     assert sum_for(list, "b.zip") == .None && sum_for(list, ".zip") == .None && sum_for("", "a.zip") == .None
 }
+
+test "the list of installed apps is told the new version" {
+    let argv = list_version("C:\\Windows", "1.2.3")
+    assert argv[0] == "C:\\Windows\\System32\\reg.exe"
+    assert argv[2] == "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\gcole14.BloodBank_is1"
+    assert argv.contains("DisplayVersion") && argv.contains("1.2.3") && argv.contains("/f")
+}

@@ -7,18 +7,21 @@ what the program may touch, then build it and open it. Blood Bank is written in 
 
 ## Get it
 
-Download it from the [latest release](https://github.com/gcole14/blood-bank/releases/latest), unpack it
-somewhere of your own, and open it:
+Download it from the [latest release](https://github.com/gcole14/blood-bank/releases/latest). On Windows, run
+the installer. Otherwise unpack it somewhere of your own and open it:
 
 | system | file |
 | --- | --- |
-| Windows 10 or 11, x64 | `windows-x64.zip` |
+| Windows 10 or 11, x64 | `windows-x64-setup.exe`, or `windows-x64.zip` to run it without installing |
 | Linux, x64 | `linux-x86_64.tar.gz`, for Ubuntu 24.04 or something as new |
 | macOS 15, Apple Silicon | `macos-arm64.zip` |
 
 It isn't signed with a paid certificate, so your system warns you the first time. On Windows, choose
 *More info*, then *Run anyway*. On a Mac, move it to Applications, try to open it once, then allow it in
 System Settings under Privacy & Security.
+
+The Windows installer is for your user only, so it doesn't need an administrator. It adds Blood Bank to the
+Start menu and to Settings > Apps, where you can uninstall it. Uninstalling keeps your library.
 
 **It says what's missing.** When it starts, Blood Bank looks for Blood, Clang, git and, on Windows, Visual
 Studio's C++ tools. A panel lists whatever has to be installed or updated, with a button that does it. The
@@ -65,7 +68,7 @@ build windows on your system:
 
 | system | needs |
 | --- | --- |
-| Windows | LLVM 16 or newer, and Visual Studio Build Tools with the C++ workload |
+| Windows | LLVM 16 or newer, Visual Studio Build Tools with the C++ workload, and [Inno Setup](https://jrsoftware.org/isinfo.php) 6 to make the installer |
 | Linux | Clang 19, patchelf, a Vulkan driver, [wgpu-native](https://github.com/gfx-rs/wgpu-native/releases) 29 in `/usr/local`, and the development packages listed in [`build.yml`](.github/workflows/build.yml) |
 | macOS | Xcode Command Line Tools 16.3 or newer |
 
@@ -89,6 +92,7 @@ cd blood-bank
 | `library.blood` | what's on disk |
 | `setup.blood`, `installing.blood` | what has to be installed, and installing it |
 | `renew.blood`, `renewing.blood` | Blood Bank's own updates |
+| `installer.iss` | the Windows installer |
 | `platform.blood` | everything that differs between Windows, Linux and macOS |
 | `repo.blood`, `manifest.blood`, `github.blood` | read links, `package.blood` files and search results |
 

@@ -163,6 +163,11 @@ priv fn Engine.put_in_place(mut e: Engine, mut s: State) needs { std.sys.Fs, std
     if swapped is .Err(err) {
         return broken(mut s, version, "couldn't replace the old version, so you still have it: $err")
     }
+    if (e.home.os is .Windows) && (std.sys.Fs.exists("${p.dir}/$UNINSTALLER") ?? false) {
+        // Only the number in the list is wrong if this fails.
+        let listed = try e.start(list_version(e.renewer.windows, version), e.home.root, .Null, true)
+        if move listed is .Ok(c) { let_go(move c) }
+    }
     let ran = try e.start(start_again(e.home.os, p), e.home.user, .Null, true)
     match move ran {
         .Ok(c) => {

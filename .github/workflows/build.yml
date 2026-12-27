@@ -102,11 +102,28 @@ jobs:
           Start-Sleep 8
           if ($p.HasExited) { throw "it closed with $($p.ExitCode)" }
           Stop-Process $p
+      - name: Install it, find it in the list of apps, and uninstall it
+        shell: pwsh
+        run: |
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\gcole14.BloodBank_is1'
+          $place = "$env:LOCALAPPDATA\Programs\Blood Bank"
+          $version = [regex]::Match((Get-Content package.blood -Raw), '(?m)^ *version: "(.*)"').Groups[1].Value
+          $p = Start-Process (Get-Item dist\*-setup.exe) '/VERYSILENT /SUPPRESSMSGBOXES' -PassThru -Wait
+          if ($p.ExitCode) { throw "the installer ended with $($p.ExitCode)" }
+          if ((Get-ItemProperty $key).DisplayVersion -ne $version) { throw "it isn't in the list of apps as $version" }
+          if (-not (Test-Path "$([Environment]::GetFolderPath('Programs'))\Blood Bank.lnk")) { throw "it isn't in the Start menu" }
+          $p = Start-Process "$place\Blood Bank.exe" --version -PassThru -RedirectStandardOutput said.txt
+          if (-not $p.WaitForExit(20000)) { Stop-Process $p; throw "--version never ended" }
+          if ((Get-Content said.txt) -ne "blood bank $version") { throw "--version said $(Get-Content said.txt)" }
+          $p = Start-Process "$place\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -PassThru -Wait
+          if ($p.ExitCode) { throw "the uninstaller ended with $($p.ExitCode)" }
+          if ((Test-Path $key) -or (Test-Path "$place\Blood Bank.exe")) { throw "it's still there after uninstalling" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
             dist/*.zip
+            dist/*-setup.exe
             target/shots
   # A tag like v0.1.0 makes a release that running copies then offer to update to.
   release:
@@ -130,7 +147,7 @@ jobs:
           mkdir release
           cp built/*/dist/blood-bank-* release/
           cd release
-          for file in windows-x64.zip linux-x86_64.tar.gz macos-arm64.zip; do test -f "blood-bank-$version-$file"; done
+          for file in windows-x64.zip windows-x64-setup.exe linux-x86_64.tar.gz macos-arm64.zip; do test -f "blood-bank-$version-$file"; done
           sha256sum blood-bank-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
           # Published only once every file is there, so that no copy finds half a release.

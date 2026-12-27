@@ -1,7 +1,7 @@
 /// Blood Bank: a home for programs written in Blood.
 Package {
     name: "bank"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bank.main"
     toolchain: "0.0.22"
     caps: [.Fs, .Env, .Process, .Stdio]
